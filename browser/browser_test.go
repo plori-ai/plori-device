@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -34,12 +35,16 @@ func startChrome(t *testing.T, dir string) *chromeFixture {
 	t.Helper()
 	bin := os.Getenv("PLORI_TEST_CHROME_BINARY")
 	if bin == "" {
-		t.Skip("set PLORI_TEST_CHROME_BINARY to a Chrome or Chromium executable (and install xvfb-run) to run this")
+		t.Skip("set PLORI_TEST_CHROME_BINARY to a Chrome or Chromium executable (and install xvfb-run on Linux) to run this")
 	}
-	if _, err := exec.LookPath("xvfb-run"); err != nil {
-		t.Fatalf("xvfb-run unavailable: %v", err)
+	name, args := bin, []string{"--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--remote-debugging-port=0", "--user-data-dir=" + dir, "data:text/html,ExistingOne<title>LoadedOne</title>", "data:text/html,ExistingTwo<title>LoadedTwo</title>"}
+	if runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("xvfb-run"); err != nil {
+			t.Fatalf("xvfb-run unavailable: %v", err)
+		}
+		name, args = "xvfb-run", append([]string{"-a", bin}, args...)
 	}
-	cmd := exec.Command("xvfb-run", "-a", bin, "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--user-data-dir="+dir, "data:text/html,ExistingOne<title>LoadedOne</title>", "data:text/html,ExistingTwo<title>LoadedTwo</title>")
+	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

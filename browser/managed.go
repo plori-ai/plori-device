@@ -178,7 +178,7 @@ func (s *Server) startManaged(ctx context.Context) error {
 	if err != nil {
 		return s.managedFailure(FailedToStart, browserErrorf("Could not start Chrome: %w", err))
 	}
-	args := []string{"--user-data-dir=" + s.opts.ProfileDir, fmt.Sprintf("--remote-debugging-port=%d", port), "--no-first-run", "--no-default-browser-check", "--no-startup-window"}
+	args := []string{"--user-data-dir=" + s.opts.ProfileDir, fmt.Sprintf("--remote-debugging-port=%d", port), "--no-first-run", "--no-default-browser-check", "--no-startup-window", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"}
 	var guard *networkGuard
 	id := chromeIdentity{Port: port, Executable: bin}
 	if !s.opts.AllowLocal {

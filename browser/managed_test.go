@@ -100,7 +100,7 @@ func TestManagedLifecycle(t *testing.T) {
 	if s.process == nil || s.State() != Connected {
 		t.Fatal("Chrome did not start")
 	}
-	want := []string{"--user-data-dir=" + dir, fmt.Sprintf("--remote-debugging-port=%d", readIdentityPort(t, dir)), "--no-first-run", "--no-default-browser-check", "--no-startup-window", "--no-sandbox"}
+	want := []string{"--user-data-dir=" + dir, fmt.Sprintf("--remote-debugging-port=%d", readIdentityPort(t, dir)), "--no-first-run", "--no-default-browser-check", "--no-startup-window", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--no-sandbox"}
 	if strings.Join(s.process.cmd.Args[1:], "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("arguments: %q", s.process.cmd.Args)
 	}

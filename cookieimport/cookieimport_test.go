@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -86,6 +87,9 @@ func TestChromiumImport(t *testing.T) {
 	bin := os.Getenv("PLORI_TEST_CHROME_BINARY")
 	if bin == "" {
 		t.Skip("PLORI_TEST_CHROME_BINARY is unset")
+	}
+	if runtime.GOOS == "darwin" && os.Getenv("PLORI_TEST_KEYCHAIN") != "1" {
+		t.Skip("on macOS the import reads Chrome Safe Storage from the Keychain; set PLORI_TEST_KEYCHAIN=1 to run it")
 	}
 	const secret = "private-test-cookie-value-4381"
 	logs := &lockedLog{}

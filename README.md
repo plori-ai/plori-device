@@ -45,6 +45,10 @@ To import sign-ins in the macOS app, review the Chrome profile and sites, then c
 
 The module is at v0. Its API, including the `devicewire` message types and relay routes, can change in a minor release.
 
+## Contributing
+
+This repository is a copy of a directory in Plori's private repository. It updates after each Plori release. You can open issues and pull requests here. We apply accepted changes in the private repository, and the next update copies them here.
+
 ## License
 
 [Apache License 2.0](LICENSE).
