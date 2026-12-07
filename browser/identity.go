@@ -19,8 +19,11 @@ type chromeIdentity struct {
 	PID        int
 	Port       int
 	Executable string
-	Proxy      string `json:",omitempty"`
-	ProxyPID   int    `json:",omitempty"`
+	// Binary is the executable of the running process when Executable is a
+	// launcher script, as google-chrome is in Linux packages.
+	Binary   string `json:",omitempty"`
+	Proxy    string `json:",omitempty"`
+	ProxyPID int    `json:",omitempty"`
 }
 
 func (s *Server) identityPath() string { return filepath.Join(s.opts.ProfileDir, "PloriChrome.json") }
@@ -69,8 +72,15 @@ func (s *Server) managedEndpoint(closing bool) (string, error) {
 	if err != nil || (runtime.GOOS == "windows" && !strings.EqualFold(actual, expected)) || (runtime.GOOS != "windows" && actual != expected) {
 		return "", browserError("Chrome executable does not match")
 	}
-	if err = verifyChromeIdentity(id, s.opts.ProfileDir); err != nil {
+	binary, err := verifyChromeIdentity(id, s.opts.ProfileDir, s.startedChrome(id.PID))
+	if err != nil {
 		return "", err
+	}
+	if binary != id.Binary {
+		id.Binary = binary
+		if err := s.saveIdentity(id); err != nil {
+			return "", err
+		}
 	}
 	if s.opts.AllowLocal != (id.Proxy == "") {
 		return "", errNetworkGuard
@@ -102,26 +112,53 @@ func (s *Server) managedEndpoint(closing bool) (string, error) {
 	}
 	return v.WebSocketDebuggerURL, nil
 }
-func verifyChromeIdentity(id chromeIdentity, profile string) error {
+
+// startedChrome reports whether pid is the running Chrome process that this
+// Server started. Callers hold managedMu, which guards s.process.
+func (s *Server) startedChrome(pid int) bool {
+	p := s.process
+	if p == nil || p.cmd.Process.Pid != pid {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// verifyChromeIdentity checks that the recorded process is the Plori Chrome
+// and returns the executable to record as Binary. On Linux a process that this
+// Server started and that owns the debugging port is Chrome, so its executable
+// is recorded even when the launcher was a script.
+func verifyChromeIdentity(id chromeIdentity, profile string, started bool) (string, error) {
 	if !ownsLoopbackListener(id.PID, id.Port) {
-		return browserError("Chrome debugging port does not belong to the Plori browser")
+		return "", browserError("Chrome debugging port does not belong to the Plori browser")
 	}
 	if runtime.GOOS == "windows" {
-		return verifyWindowsChrome(id, profile)
+		return id.Binary, verifyWindowsChrome(id, profile)
 	}
 	executable, err := filepath.EvalSymlinks(id.Executable)
 	if err != nil {
-		return err
+		return "", err
 	}
+	binary := id.Binary
 	if runtime.GOOS == "linux" {
 		actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", id.PID))
-		if err != nil || actual != executable {
-			return browserError("Chrome executable does not match")
+		switch {
+		case err != nil:
+			return "", browserError("Chrome executable does not match")
+		case actual == executable, actual == binary:
+		case started:
+			binary = actual
+		default:
+			return "", browserError("Chrome executable does not match")
 		}
 	} else {
 		out, err := exec.Command("lsof", "-a", "-p", strconv.Itoa(id.PID), "-d", "txt", "-Fn").Output()
 		if err != nil {
-			return err
+			return "", err
 		}
 		found := false
 		for _, line := range strings.Split(string(out), "\n") {
@@ -133,23 +170,23 @@ func verifyChromeIdentity(id chromeIdentity, profile string) error {
 			}
 		}
 		if !found {
-			return browserError("Chrome executable does not match")
+			return "", browserError("Chrome executable does not match")
 		}
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(id.PID), "-o", "command=").Output()
 	if err != nil {
-		return err
+		return "", err
 	}
 	line := string(out)
 	flag := "--user-data-dir=" + profile
 	i := strings.Index(line, flag)
 	if i < 0 || (i > 0 && line[i-1] != ' ') || (i+len(flag) < len(line) && line[i+len(flag)] != ' ' && line[i+len(flag)] != '\n') {
-		return browserError("Chrome profile does not match")
+		return "", browserError("Chrome profile does not match")
 	}
 	if id.Proxy != "" {
-		return id.checkGuardFlags(line)
+		return binary, id.checkGuardFlags(line)
 	}
-	return nil
+	return binary, nil
 }
 
 func ownsLoopbackListener(pid, port int) bool {

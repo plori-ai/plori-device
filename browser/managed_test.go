@@ -225,6 +225,31 @@ func TestManagedStalePortAndReuse(t *testing.T) {
 	s2.Close()
 	good(t, c, "browser_describe", map[string]any{})
 }
+
+// Linux packages install google-chrome as a script that runs the real binary,
+// so the Chrome process executable differs from the configured path.
+func TestManagedChromeThroughWrapperScript(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the wrapper script is a Linux package layout")
+	}
+	bin := os.Getenv("PLORI_TEST_CHROME_BINARY")
+	if bin == "" {
+		t.Skip("set PLORI_TEST_CHROME_BINARY to run Chromium tests")
+	}
+	wrapper := filepath.Join(t.TempDir(), "google-chrome")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/bash\nexec -a \"$0\" '"+bin+"' \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PLORI_TEST_CHROME_BINARY", wrapper)
+	dir := t.TempDir()
+	s := managedServerWithOptions(t, Options{ProfileDir: dir})
+	good(t, client(t, s), "browser_describe", map[string]any{})
+	s2 := managedServerWithOptions(t, Options{ProfileDir: dir})
+	good(t, client(t, s2), "browser_describe", map[string]any{})
+	if s2.process != nil {
+		t.Fatal("did not reuse Chrome")
+	}
+}
 func TestManagedChromeMissing(t *testing.T) {
 	s := New(Options{ProfileDir: t.TempDir(), ChromeExecutable: filepath.Join(t.TempDir(), "missing-chrome")})
 	s.Start(context.Background())
