@@ -1,0 +1,611 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/plori-ai/plori-device/devicewire"
+)
+
+var ErrRevoked = errors.New("device credential revoked")
+var ErrSuperseded = errors.New("another Plori Desktop is connected as this device")
+
+// ErrUpgradeRequired is returned, wrapped with the server's reason naming the minimum
+// version, when the control plane refuses this version.
+var ErrUpgradeRequired = errors.New("update required")
+
+type Core struct {
+	Store            CredentialStore
+	BaseURL, Version string
+	Client           string // devicewire client name; selects the minimum version the control plane applies
+	HTTPClient       *http.Client
+	Echo             bool
+	OnEvent          func(string)
+	Wait             func(context.Context, time.Duration) error
+	mu               sync.Mutex
+	settings         Settings
+	servers          map[devicewire.Server]*mcp.Server
+	leases           Leases
+	changed          chan struct{}
+	sessions         map[sessionKey]*rpcSession
+	stopped          map[sessionKey]bool
+	releasing        map[string]bool
+}
+
+func (c *Core) Register(name devicewire.Server, server *mcp.Server) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.servers == nil {
+		c.servers = make(map[devicewire.Server]*mcp.Server)
+	}
+	c.servers[name] = server
+}
+func (c *Core) SetSettings(s Settings) {
+	c.mu.Lock()
+	for key := range c.sessions {
+		if c.settings.Enabled(key.server) && !s.Enabled(key.server) {
+			c.stopSession(key)
+		}
+	}
+	c.settings = s
+	if c.changed != nil {
+		select {
+		case c.changed <- struct{}{}:
+		default:
+		}
+	}
+	c.mu.Unlock()
+}
+func (c *Core) StopServer(name devicewire.Server) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.sessions {
+		if key.server == name {
+			c.stopSession(key)
+		}
+	}
+}
+
+func (c *Core) stopSession(key sessionKey) {
+	c.stopped[key] = true
+	c.sessions[key].stopped.Store(true)
+	c.leases.releaseTarget(key.server, key.run)
+	c.closeSession(key)
+}
+
+func (c *Core) hello(id string) devicewire.Frame {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	servers := []devicewire.Server{}
+	for _, n := range []devicewire.Server{devicewire.ServerBrowser, devicewire.ServerAndroid, devicewire.ServerIOS, devicewire.ServerEcho} {
+		if c.servers[n] != nil && (c.settings.Enabled(n) || (n == devicewire.ServerEcho && c.Echo)) {
+			servers = append(servers, n)
+		}
+	}
+	return devicewire.Frame{Type: devicewire.FrameHello, Hello: &devicewire.Hello{DeviceID: id, Client: c.Client, AppVersion: c.Version, Platform: runtime.GOOS, Servers: servers}}
+}
+func (c *Core) event(s string) {
+	if c.OnEvent != nil {
+		c.OnEvent(s)
+	}
+}
+func waitDuration(ctx context.Context, duration time.Duration) error { return wait(ctx, duration) }
+
+func (c *Core) Run(ctx context.Context) error {
+	if err := validateBaseURL(c.BaseURL); err != nil {
+		return err
+	}
+	cred, err := c.Store.Load()
+	if err != nil {
+		return err
+	}
+	if strings.TrimRight(c.BaseURL, "/") != cred.BaseURL {
+		return errors.New("device credential belongs to a different base URL")
+	}
+	if c.Echo {
+		c.Register(devicewire.ServerEcho, echoServer())
+	}
+	c.mu.Lock()
+	c.sessions = make(map[sessionKey]*rpcSession)
+	c.stopped = make(map[sessionKey]bool)
+	c.releasing = make(map[string]bool)
+	c.changed = make(chan struct{}, 1)
+	c.mu.Unlock()
+	defer c.closeSessions()
+	u, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return err
+	}
+	switch u.Scheme {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	default:
+		return errors.New("invalid base URL scheme")
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + devicewire.ConnectPath
+	delay := time.Second
+	for ctx.Err() == nil {
+		h := http.Header{}
+		h.Set("Authorization", "Bearer "+cred.Secret)
+		conn, resp, e := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPHeader: h, HTTPClient: secureClient(c.HTTPClient)})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if e != nil {
+			if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+				if e = c.Store.Delete(); e != nil {
+					return fmt.Errorf("delete revoked credential: %w", e)
+				}
+				c.event("revoked")
+				return ErrRevoked
+			}
+			if ctx.Err() == nil {
+				c.event("offline")
+			}
+		} else {
+			c.event("connected")
+			delay = time.Second
+			e = c.serve(ctx, conn, cred.DeviceID)
+			_ = conn.CloseNow()
+			c.event("disconnected")
+			if websocket.CloseStatus(e) == devicewire.CloseSuperseded {
+				return ErrSuperseded
+			}
+			var closed websocket.CloseError
+			if errors.As(e, &closed) && closed.Code == devicewire.CloseUpgradeRequired {
+				c.event("upgrade_required")
+				return fmt.Errorf("%w: %s", ErrUpgradeRequired, closed.Reason)
+			}
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		wait := delay + time.Duration(rand.Int64N(int64(delay/2)+1)) //nolint:gosec // G404: backoff jitter timing, not security-relevant
+		waitFor := c.Wait
+		if waitFor == nil {
+			waitFor = waitDuration
+		}
+		if err := waitFor(ctx, wait); err != nil {
+			return nil
+		}
+		if delay < 30*time.Second {
+			delay = min(delay*2, 30*time.Second)
+		}
+	}
+	return nil
+}
+
+type sessionKey struct {
+	run    string
+	server devicewire.Server
+}
+type rpcSession struct {
+	stopped    atomic.Bool
+	conn       mcp.Connection
+	server     *mcp.ServerSession
+	mu         sync.Mutex
+	pending    map[any]chan []byte
+	closed     chan struct{}
+	turn       chan struct{}
+	sequence   int64
+	initResult []byte
+	timer      *time.Timer
+	generation uint64
+}
+
+func newSession(ctx context.Context, s *mcp.Server) (*rpcSession, error) {
+	a, b := mcp.NewInMemoryTransports()
+	ss, err := s.Connect(ctx, b, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := a.Connect(ctx)
+	if err != nil {
+		_ = ss.Close()
+		return nil, err
+	}
+	turn := make(chan struct{})
+	close(turn)
+	r := &rpcSession{conn: conn, server: ss, pending: make(map[any]chan []byte), closed: make(chan struct{}), turn: turn}
+	go r.read(ctx)
+	return r, nil
+}
+func (r *rpcSession) read(ctx context.Context) {
+	defer close(r.closed)
+	for {
+		msg, err := r.conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		response, ok := msg.(*jsonrpc.Response)
+		if !ok {
+			continue
+		}
+		data, err := jsonrpc.EncodeMessage(msg)
+		if err != nil {
+			continue
+		}
+		r.mu.Lock()
+		ch := r.pending[response.ID.Raw()]
+		delete(r.pending, response.ID.Raw())
+		r.mu.Unlock()
+		if ch != nil {
+			ch <- data
+		}
+	}
+}
+func (r *rpcSession) request(ctx context.Context, payload []byte) ([]byte, error) {
+	msg, err := jsonrpc.DecodeMessage(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, ok := msg.(*jsonrpc.Request)
+	if !ok {
+		return nil, errors.New("expected JSON-RPC request")
+	}
+	originalID := req.ID
+	if originalID.IsValid() {
+		r.sequence++
+		req.ID, err = jsonrpc.MakeID(float64(r.sequence))
+		if err != nil {
+			return nil, err
+		}
+	}
+	var ch chan []byte
+	if req.ID.IsValid() {
+		ch = make(chan []byte, 1)
+		r.mu.Lock()
+		r.pending[req.ID.Raw()] = ch
+		r.mu.Unlock()
+		defer func() { r.mu.Lock(); delete(r.pending, req.ID.Raw()); r.mu.Unlock() }()
+	}
+	if err = r.conn.Write(ctx, req); err != nil {
+		return nil, err
+	}
+	if ch == nil {
+		return nil, nil
+	}
+	select {
+	case data := <-ch:
+		msg, err := jsonrpc.DecodeMessage(data)
+		if err != nil {
+			return nil, err
+		}
+		response, ok := msg.(*jsonrpc.Response)
+		if !ok {
+			return nil, errors.New("expected JSON-RPC response")
+		}
+		response.ID = originalID
+		return jsonrpc.EncodeMessage(response)
+	case <-r.closed:
+		return nil, mcp.ErrConnectionClosed
+	case <-ctx.Done():
+		notification, _ := jsonrpc.DecodeMessage([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":%d}}`, r.sequence)))
+		cancelCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = r.conn.Write(cancelCtx, notification)
+		return nil, ctx.Err()
+	}
+}
+
+func (r *rpcSession) dispatch(ctx, sessionCtx context.Context, payload []byte) ([]byte, error) {
+	msg, err := jsonrpc.DecodeMessage(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, ok := msg.(*jsonrpc.Request)
+	if !ok {
+		return nil, errors.New("expected JSON-RPC request")
+	}
+	if r.initResult == nil {
+		init := payload
+		if req.Method != "initialize" {
+			init = []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"plori-desktop","version":"1"}}}`)
+		}
+		result, err := r.request(sessionCtx, init)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := jsonrpc.DecodeMessage(result)
+		if err != nil {
+			return nil, err
+		}
+		response, ok := parsed.(*jsonrpc.Response)
+		if !ok || response.Error != nil {
+			return result, nil
+		}
+		_, err = r.request(sessionCtx, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+		if err != nil {
+			return nil, err
+		}
+		r.initResult = result
+		if req.Method == "initialize" {
+			return result, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.Method == "initialize" {
+		parsed, err := jsonrpc.DecodeMessage(r.initResult)
+		if err != nil {
+			return nil, err
+		}
+		response := parsed.(*jsonrpc.Response)
+		response.ID = req.ID
+		return jsonrpc.EncodeMessage(response)
+	}
+	if req.Method == "notifications/initialized" {
+		return nil, nil
+	}
+	return r.request(ctx, payload)
+}
+
+func (c *Core) closeSessions() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.sessions {
+		c.leases.releaseTarget(key.server, key.run)
+		c.closeSession(key)
+	}
+}
+
+func (c *Core) closeSession(key sessionKey) {
+	session := c.sessions[key]
+	if session.timer != nil {
+		session.timer.Stop()
+	}
+	delete(c.sessions, key)
+	_ = session.conn.Close()
+	_ = session.server.Close()
+}
+
+func (c *Core) touchSession(key sessionKey, session *rpcSession) {
+	session.generation++
+	generation := session.generation
+	if session.timer != nil {
+		session.timer.Stop()
+	}
+	session.timer = time.AfterFunc(devicewire.LeaseIdle, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.sessions[key] != session || session.generation != generation || c.releasing[key.run] {
+			return
+		}
+		c.leases.releaseTarget(key.server, key.run)
+		c.closeSession(key)
+	})
+}
+
+type deviceConnection struct {
+	core        *Core
+	ctx, parent context.Context
+	conn        *websocket.Conn
+	writeMu     sync.Mutex
+}
+
+func (d *deviceConnection) write(f devicewire.Frame) error {
+	if len(f.Payload) > devicewire.MaxPayloadBytes {
+		return errors.New("response exceeds payload limit")
+	}
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	return wsjson.Write(d.ctx, d.conn, f)
+}
+
+func (c *Core) serve(parent context.Context, conn *websocket.Conn, id string) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	conn.SetReadLimit(devicewire.MaxPayloadBytes + 65536)
+	d := &deviceConnection{core: c, ctx: ctx, parent: parent, conn: conn}
+	if err := d.write(c.hello(id)); err != nil {
+		return err
+	}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.changed:
+				if d.write(c.hello(id)) != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	for {
+		var frame devicewire.Frame
+		if err := wsjson.Read(ctx, conn, &frame); err != nil {
+			return err
+		}
+		if err := frame.Validate(); err != nil {
+			return err
+		}
+		if err := d.handle(frame); err != nil {
+			return err
+		}
+	}
+}
+
+func (d *deviceConnection) handle(f devicewire.Frame) error {
+	switch f.Type {
+	case devicewire.FramePing:
+		return d.write(devicewire.Frame{Type: devicewire.FramePong, ID: f.ID})
+	case devicewire.FrameRelease:
+		d.core.release(d.parent, f.RunID)
+	case devicewire.FrameRequest:
+		return d.request(f)
+	}
+	return nil
+}
+
+type closingSession struct {
+	key     sessionKey
+	session *rpcSession
+	done    <-chan struct{}
+}
+
+func (c *Core) release(ctx context.Context, runID string) {
+	c.mu.Lock()
+	if c.releasing[runID] {
+		c.mu.Unlock()
+		return
+	}
+	c.releasing[runID] = true
+	var closing []closingSession
+	for key, session := range c.sessions {
+		if key.run == runID {
+			closing = append(closing, closingSession{key, session, session.turn})
+		}
+	}
+	c.mu.Unlock()
+	go c.finishRelease(ctx, runID, closing)
+}
+
+func (c *Core) finishRelease(ctx context.Context, runID string, closing []closingSession) {
+	for _, item := range closing {
+		select {
+		case <-ctx.Done():
+			return
+		case <-item.done:
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, item := range closing {
+		if c.sessions[item.key] == item.session {
+			c.closeSession(item.key)
+		}
+	}
+	c.leases.Release(runID)
+	for key := range c.stopped {
+		if key.run == runID {
+			delete(c.stopped, key)
+		}
+	}
+	delete(c.releasing, runID)
+}
+
+func (c *Core) acquireLocked(key sessionKey) bool {
+	if c.releasing[key.run] {
+		return false
+	}
+	if key.server == devicewire.ServerAndroid {
+		return true
+	}
+	for session := range c.sessions {
+		if session.server == key.server && c.releasing[session.run] {
+			return false
+		}
+	}
+	return c.leases.Acquire(key.server, key.run)
+}
+
+func (c *Core) requestSession(ctx context.Context, f devicewire.Frame) (*rpcSession, <-chan struct{}, chan struct{}, devicewire.ErrorCode, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	srv := c.servers[f.Server]
+	enabled := c.settings.Enabled(f.Server) || (f.Server == devicewire.ServerEcho && c.Echo)
+	key := sessionKey{f.RunID, f.Server}
+	if srv == nil || !enabled || c.stopped[key] {
+		return nil, nil, nil, devicewire.ErrCapabilityOff, nil
+	}
+	if !c.acquireLocked(key) {
+		return nil, nil, nil, devicewire.ErrDeviceBusy, nil
+	}
+	session := c.sessions[key]
+	if session == nil {
+		var err error
+		session, err = newSession(ctx, srv)
+		if err != nil {
+			c.leases.releaseTarget(key.server, key.run)
+			return nil, nil, nil, "", err
+		}
+		c.sessions[key] = session
+	}
+	c.touchSession(key, session)
+	previous := session.turn
+	next := make(chan struct{})
+	session.turn = next
+	return session, previous, next, "", nil
+}
+
+func (d *deviceConnection) request(f devicewire.Frame) error {
+	rpcID, notification, err := devicewire.RequestID(f.Payload)
+	if err != nil {
+		return err
+	}
+	session, previous, next, failure, err := d.core.requestSession(d.parent, f)
+	if err != nil {
+		return err
+	}
+	if failure != "" {
+		if notification {
+			return nil
+		}
+		return d.write(devicewire.Frame{Type: devicewire.FrameResponse, ID: f.ID, Payload: devicewire.ErrorResponse(rpcID, failure, string(failure))})
+	}
+	go d.dispatch(f, rpcID, notification, session, previous, next)
+	return nil
+}
+
+func (d *deviceConnection) dispatch(f devicewire.Frame, rpcID json.RawMessage, notification bool, session *rpcSession, previous <-chan struct{}, next chan struct{}) {
+	defer close(next)
+	select {
+	case <-d.ctx.Done():
+		return
+	case <-previous:
+	}
+	payload, err := session.dispatch(d.ctx, d.parent, f.Payload)
+	if notification {
+		return
+	}
+	if err != nil {
+		payload = devicewire.ErrorResponse(rpcID, devicewire.ErrResultUnknown, string(devicewire.ErrResultUnknown))
+	}
+	if f.Server == devicewire.ServerAndroid && session.stopped.Load() {
+		payload = devicewire.ErrorResponse(rpcID, devicewire.ErrCapabilityOff, string(devicewire.ErrCapabilityOff))
+	}
+	if len(payload) > devicewire.MaxPayloadBytes {
+		payload = devicewire.ErrorResponse(rpcID, devicewire.ErrResultUnknown, "response exceeds payload limit")
+	}
+	_ = d.write(devicewire.Frame{Type: devicewire.FrameResponse, ID: f.ID, Payload: payload})
+}
+func echoServer() *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "echo", Version: "1"}, nil)
+	mcp.AddTool(s, &mcp.Tool{Name: "echo"}, func(_ context.Context, _ *mcp.CallToolRequest, args struct {
+		Text string `json:"text"`
+	}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: args.Text}}}, nil, nil
+	})
+	mcp.AddTool(s, &mcp.Tool{Name: "sleep"}, func(ctx context.Context, _ *mcp.CallToolRequest, args struct {
+		MS int `json:"ms"`
+	}) (*mcp.CallToolResult, any, error) {
+		t := time.NewTimer(time.Duration(args.MS) * time.Millisecond)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-t.C:
+			return &mcp.CallToolResult{}, nil, nil
+		}
+	})
+	return s
+}

@@ -1,0 +1,11 @@
+<!doctype html>
+<title>Attach files</title>
+<label for="files">Videos</label>
+<input id="files" type="file" multiple hidden>
+<output></output>
+<script>
+  document.querySelector('input').onchange = async ({target}) => {
+    const entries = await Promise.all(Array.from(target.files, async file => file.name + '=' + await file.text()))
+    document.querySelector('output').textContent = entries.join(', ')
+  }
+</script>
