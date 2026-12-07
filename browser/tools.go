@@ -407,6 +407,7 @@ func (t *tab) action(ctx context.Context, name string, a arguments) (string, err
 	}
 	switch name {
 	case devicewire.ToolBrowserClick:
+		waitForFrames(ctx)
 		clickCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 		clicked := false
 		_, err := chromedp.RunResponse(clickCtx, chromedp.Func(func(ctx context.Context, target *chromedp.Target) error {
@@ -436,12 +437,24 @@ func (t *tab) action(ctx context.Context, name string, a arguments) (string, err
 		}
 		return fmt.Sprintf("Selected '%s' in '%s'", a.Value, a.Selector), nil
 	case devicewire.ToolBrowserPressKey:
+		waitForFrames(ctx)
 		if err := chromedp.Do(ctx, chromedp.Focus(a.Selector), chromedp.KeyEvent(kb.Enter)); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("Pressed key '%s'", a.Key), nil
 	}
 	return "", browserError("Unknown tool")
+}
+
+// waitForFrames waits up to two seconds for the page to render two animation
+// frames before input is sent, as Playwright does before a click. Chrome can
+// drop input that arrives before the page is ready; an agent window on macOS
+// renders few frames, so a click right after navigation often reported success
+// without reaching the page.
+func waitForFrames(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, _ = chromedp.Run(ctx, chromedp.Evaluate[chromedp.Void](`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))`, chromedp.EvalAwaitPromise))
 }
 
 type presentedError struct {
