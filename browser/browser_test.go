@@ -201,6 +201,40 @@ func TestDeviceBrowserRefusesPageScripts(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceBrowserReadPageContract(t *testing.T) {
+	c := client(t, New(Options{}))
+	const tool = "browser_read_page"
+	for _, format := range []string{"markdown", "text", "html", "links"} {
+		t.Run(format, func(t *testing.T) {
+			text, failed := call(t, c, tool, map[string]any{
+				"url": "http://127.0.0.1/", "format": format, "wait_for": "main", "timeout_seconds": 120,
+			})
+			if !failed || text != "Error: Private or local addresses are not allowed" {
+				t.Fatalf("private destination: %q (isError=%t)", text, failed)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"missing url", map[string]any{"format": "text"}},
+		{"missing format", map[string]any{"url": "https://example.test"}},
+		{"unknown format", map[string]any{"url": "https://example.test", "format": "json"}},
+		{"script argument", map[string]any{"url": "https://example.test", "format": "text", "eval": "1+2"}},
+		{"zero timeout", map[string]any{"url": "https://example.test", "format": "text", "timeout_seconds": 0}},
+		{"timeout above limit", map[string]any{"url": "https://example.test", "format": "text", "timeout_seconds": 121}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, failed := call(t, c, tool, tc.args)
+			if !failed || !strings.Contains(text, "validating") {
+				t.Fatalf("invalid arguments: %q (isError=%t)", text, failed)
+			}
+		})
+	}
+}
+
 func TestBrowserIntegration(t *testing.T) {
 	dir := t.TempDir()
 	f := startChrome(t, dir)
@@ -323,6 +357,58 @@ func TestBrowserIntegration(t *testing.T) {
 		if got := good(t, c, "browser_close", args); got != "All browser tabs closed." {
 			t.Fatal(got)
 		}
+	})
+	t.Run("read-page", func(t *testing.T) {
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<h2>Read operation</h2><input type="hidden" value="private-fixture"><script>
+window.addEventListener('load', () => setTimeout(() => {
+  const main = document.createElement('main');
+  main.innerHTML = '<p>Loaded after navigation</p><a href="/next">Next</a>';
+  document.body.append(main);
+}, 250));
+</script>`)
+		}))
+		defer site.Close()
+		for _, tc := range []struct {
+			format string
+			want   []string
+		}{
+			{"markdown", []string{"## Read operation", "Loaded after navigation", "[Next](<" + site.URL + "/next>)"}},
+			{"text", []string{"Read operation", "Loaded after navigation", "Next"}},
+			{"html", []string{"<h2>Read operation</h2>", `<main><p>Loaded after navigation</p><a href="/next">Next</a></main>`}},
+			{"links", []string{site.URL + "/next"}},
+		} {
+			t.Run(tc.format, func(t *testing.T) {
+				got := good(t, c, "browser_read_page", map[string]any{
+					"url": site.URL + "/?format=" + tc.format, "format": tc.format, "wait_for": "main", "timeout_seconds": 5,
+				})
+				for _, part := range tc.want {
+					if !strings.Contains(got, part) {
+						t.Errorf("read page = %q, want %q", got, part)
+					}
+				}
+				if strings.Contains(got, "private-fixture") || strings.Contains(got, "<script") {
+					t.Errorf("read page returned hidden input or script: %q", got)
+				}
+			})
+		}
+		t.Run("wait-for-missing", func(t *testing.T) {
+			start := time.Now()
+			text, failed := call(t, c, "browser_read_page", map[string]any{
+				"url": site.URL + "/?wait=missing", "format": "text", "wait_for": "#never", "timeout_seconds": 1,
+			})
+			if !failed || text != "Error: Could not find the requested element before reading the page" {
+				t.Fatalf("missing wait_for element: %q (isError=%t)", text, failed)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Fatalf("missing wait_for element took %s with a 1 s timeout", elapsed)
+			}
+			if got := good(t, c, "browser_read_page", map[string]any{"url": site.URL + "/?after=missing", "format": "text", "wait_for": "main"}); !strings.Contains(got, "Loaded after navigation") {
+				t.Fatalf("read after a missing element = %q", got)
+			}
+		})
+		good(t, c, "browser_close", nil)
 	})
 	t.Run("owned-tabs", func(t *testing.T) {
 		c1 := client(t, s)

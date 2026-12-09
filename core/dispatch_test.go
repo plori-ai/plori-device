@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,11 +89,30 @@ func desktopCall(name, arguments string) string {
 }
 
 func TestDesktopDispatchSwitchesAndNotification(t *testing.T) {
-	f := newDesktopFixture(t, func(c *Core) { c.Register(devicewire.ServerBrowser, echoServer()) })
-	hello := f.recv(t)
-	if hello.Type != devicewire.FrameHello || len(hello.Hello.Servers) != 1 {
-		t.Fatalf("hello: %+v", hello)
+	f := newDesktopFixture(t, func(c *Core) {
+		c.Client = devicewire.ClientDesktopApp
+		c.Register(devicewire.ServerBrowser, echoServer())
+	})
+	checkHello := func(want ...devicewire.Server) {
+		t.Helper()
+		var frame struct {
+			Type  devicewire.FrameType `json:"type"`
+			Hello struct {
+				Servers           []devicewire.Server `json:"servers"`
+				BrowserEnableCard bool                `json:"browser_enable_card"`
+			} `json:"hello"`
+		}
+		if err := wsjson.Read(f.ctx, f.conn, &frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Type != devicewire.FrameHello || !slices.Equal(frame.Hello.Servers, want) {
+			t.Fatalf("hello: %+v, want servers %v", frame, want)
+		}
+		if !frame.Hello.BrowserEnableCard {
+			t.Errorf("hello with servers %v is missing browser_enable_card:true", frame.Hello.Servers)
+		}
 	}
+	checkHello(devicewire.ServerEcho)
 	for _, server := range []devicewire.Server{devicewire.ServerBrowser, devicewire.ServerAndroid} {
 		f.request(t, server, "one", "off", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 		got := f.recv(t)
@@ -102,10 +122,7 @@ func TestDesktopDispatchSwitchesAndNotification(t *testing.T) {
 		}
 	}
 	f.core.SetSettings(Settings{Browser: true})
-	hello = f.recv(t)
-	if hello.Type != devicewire.FrameHello || len(hello.Hello.Servers) != 2 || hello.Hello.Servers[0] != devicewire.ServerBrowser {
-		t.Fatalf("changed hello: %+v", hello)
-	}
+	checkHello(devicewire.ServerBrowser, devicewire.ServerEcho)
 	f.initialize(t, devicewire.ServerEcho, "one")
 	f.send(t, devicewire.Frame{Type: devicewire.FramePing, ID: "barrier"})
 	if got := f.recv(t); got.Type != devicewire.FramePong || got.ID != "barrier" {

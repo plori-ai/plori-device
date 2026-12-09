@@ -96,7 +96,14 @@ func (c *Core) hello(id string) devicewire.Frame {
 			servers = append(servers, n)
 		}
 	}
-	return devicewire.Frame{Type: devicewire.FrameHello, Hello: &devicewire.Hello{DeviceID: id, Client: c.Client, AppVersion: c.Version, Platform: runtime.GOOS, Servers: servers}}
+	return devicewire.Frame{Type: devicewire.FrameHello, Hello: &devicewire.Hello{
+		DeviceID:          id,
+		Client:            c.Client,
+		AppVersion:        c.Version,
+		Platform:          runtime.GOOS,
+		Servers:           servers,
+		BrowserEnableCard: true,
+	}}
 }
 func (c *Core) event(s string) {
 	if c.OnEvent != nil {

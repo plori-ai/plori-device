@@ -28,6 +28,9 @@ type arguments struct {
 	Value             string         `json:"value"`
 	Key               string         `json:"key"`
 	URL               string         `json:"url"`
+	Format            string         `json:"format"`
+	WaitFor           string         `json:"wait_for"`
+	TimeoutSeconds    int            `json:"timeout_seconds"`
 }
 
 func result(text string, failed bool) *mcp.CallToolResult {
@@ -39,6 +42,7 @@ func (s *Server) addTools() {
 		required []string
 	}{
 		{devicewire.ToolBrowserNavigate, []string{devicewire.ArgURL}},
+		{devicewire.ToolBrowserReadPage, []string{devicewire.ArgURL, devicewire.ArgFormat}},
 		{devicewire.ToolBrowserBack, nil},
 		{devicewire.ToolBrowserDescribe, nil},
 		{devicewire.ToolBrowserSettle, nil},
@@ -70,6 +74,11 @@ func (s *Server) addTools() {
 		}
 		if d.name == devicewire.ToolBrowserDescribe {
 			props[devicewire.ArgIncludeFileInputs] = map[string]string{"type": "boolean"}
+		}
+		if d.name == devicewire.ToolBrowserReadPage {
+			props[devicewire.ArgFormat] = map[string]any{"type": "string", "enum": []string{"markdown", "text", "html", "links"}}
+			props[devicewire.ArgWaitFor] = map[string]string{"type": "string"}
+			props[devicewire.ArgTimeoutSeconds] = map[string]any{"type": "integer", "minimum": 1, "maximum": 120}
 		}
 		if d.name == devicewire.ToolBrowserUpload {
 			props[devicewire.ArgFiles] = map[string]any{
@@ -108,13 +117,13 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 		}
 		return result("All browser tabs closed.", false)
 	}
-	if err := s.connected(ctx); err != nil {
-		return result("Error: "+displayError(err), true)
-	}
-	if name == devicewire.ToolBrowserNavigate {
+	if name == devicewire.ToolBrowserNavigate || name == devicewire.ToolBrowserReadPage {
 		if err := s.checkURL(a.URL); err != nil {
 			return result("Error: "+displayError(err), true)
 		}
+	}
+	if err := s.connected(ctx); err != nil {
+		return result("Error: "+displayError(err), true)
 	}
 	if name == devicewire.ToolBrowserClose {
 		s.mu.Lock()
@@ -276,6 +285,8 @@ func (t *tab) call(ctx context.Context, name string, a arguments) (string, error
 	switch name {
 	case devicewire.ToolBrowserNavigate:
 		return t.navigate(ctx, a)
+	case devicewire.ToolBrowserReadPage:
+		return t.readPage(ctx, a)
 	case devicewire.ToolBrowserBack:
 		return t.back(ctx)
 	case devicewire.ToolBrowserDescribe:
@@ -301,18 +312,43 @@ func (t *tab) call(ctx context.Context, name string, a arguments) (string, error
 	return "", browserError("Unknown tool")
 }
 func (t *tab) navigate(ctx context.Context, a arguments) (string, error) {
-	if err := chromedp.Do(ctx, chromedp.Navigate(a.URL)); err != nil {
-		var failure *chromedp.LoadError
-		if t.guarded && errors.As(err, &failure) && (failure.ErrorText == "net::ERR_SOCKS_CONNECTION_FAILED" || failure.ErrorText == "net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE") {
-			return "", browserError("Navigation failed: the browser proxy refused the connection")
-		}
-		return "", browserError("Navigation failed")
+	if err := t.navigateURL(ctx, a.URL); err != nil {
+		return "", err
 	}
 	title, err := chromedp.Run(ctx, chromedp.Title())
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Navigated to %s — %q", a.URL, title), nil
+}
+
+func (t *tab) navigateURL(ctx context.Context, rawURL string) error {
+	if err := chromedp.Do(ctx, chromedp.Navigate(rawURL)); err != nil {
+		var failure *chromedp.LoadError
+		if t.guarded && errors.As(err, &failure) && (failure.ErrorText == "net::ERR_SOCKS_CONNECTION_FAILED" || failure.ErrorText == "net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE") {
+			return browserError("Navigation failed: the browser proxy refused the connection")
+		}
+		return browserError("Navigation failed")
+	}
+	return nil
+}
+
+func (t *tab) readPage(ctx context.Context, a arguments) (string, error) {
+	timeout := a.TimeoutSeconds
+	if timeout == 0 {
+		timeout = 30
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+	if err := t.navigateURL(ctx, a.URL); err != nil {
+		return "", err
+	}
+	if a.WaitFor != "" {
+		if err := chromedp.Do(ctx, chromedp.WaitReady(chromedp.CSS(a.WaitFor))); err != nil {
+			return "", browserError("Could not find the requested element before reading the page")
+		}
+	}
+	return runBrowserScript(ctx, browserReadPageScripts[a.Format])
 }
 
 func (t *tab) back(ctx context.Context) (string, error) {

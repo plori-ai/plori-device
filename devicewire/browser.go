@@ -7,6 +7,7 @@ import (
 
 const (
 	ToolBrowserNavigate        = "browser_navigate"
+	ToolBrowserReadPage        = "browser_read_page"
 	ToolBrowserBack            = "browser_back"
 	ToolBrowserDescribe        = "browser_describe"
 	ToolBrowserSettle          = "browser_settle"
@@ -43,6 +44,9 @@ const (
 	ArgValue             = "value"
 	ArgKey               = "key"
 	ArgURL               = "url"
+	ArgFormat            = "format"
+	ArgWaitFor           = "wait_for"
+	ArgTimeoutSeconds    = "timeout_seconds"
 )
 
 const (

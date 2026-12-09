@@ -258,6 +258,9 @@ type Hello struct {
 	Platform   string `json:"platform"`
 	// Servers lists the servers that are switched on.
 	Servers []Server `json:"servers"`
+	// BrowserEnableCard reports that the app can show the card that asks the person to
+	// turn Browser on, whether or not Browser is on now.
+	BrowserEnableCard bool `json:"browser_enable_card,omitempty"`
 }
 
 // Clients of the device connection.
@@ -340,11 +343,13 @@ type Device struct {
 	AppVersion string `json:"app_version"`
 	// Online and Servers are live: a device with no connection is offline and reports
 	// no servers.
-	Online         bool                     `json:"online"`
-	Servers        []Server                 `json:"servers"`
-	CreatedAt      time.Time                `json:"created_at"`
-	LastSeenAt     time.Time                `json:"last_seen_at,omitzero"`
-	ServerConsents map[Server]ServerConsent `json:"server_consents,omitempty"`
+	Online  bool     `json:"online"`
+	Servers []Server `json:"servers"`
+	// BrowserEnableCard is the live hello's BrowserEnableCard; false when offline.
+	BrowserEnableCard bool                     `json:"browser_enable_card,omitempty"`
+	CreatedAt         time.Time                `json:"created_at"`
+	LastSeenAt        time.Time                `json:"last_seen_at,omitzero"`
+	ServerConsents    map[Server]ServerConsent `json:"server_consents,omitempty"`
 }
 
 // DeviceList is the answer of AgentDevicesPath and of the owner's device list.
