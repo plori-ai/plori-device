@@ -1,6 +1,6 @@
 module github.com/plori-ai/plori-device
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/chromedp/cdproto v0.161.2
@@ -10,7 +10,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 	github.com/things-go/go-socks5 v0.1.4
 	github.com/zalando/go-keyring v0.2.8
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 )
 
 require (
