@@ -15,8 +15,6 @@ import (
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
-	"github.com/chromedp/cdproto/emulation"
-	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
@@ -56,6 +54,7 @@ type Options struct {
 }
 type Server struct {
 	managedMu      sync.Mutex
+	pageMu         sync.Mutex
 	identity       chromeIdentity
 	networkPolicy  networkPolicy
 	startError     string
@@ -73,34 +72,21 @@ type Server struct {
 	allocCancel    context.CancelFunc
 	attempted      string
 	connecting     chan struct{}
-	tabs           map[*mcp.ServerSession]*tab
-	closed         bool
-	allowLocal     bool
-}
-
-type tab struct {
-	guarded   bool
-	mu        sync.Mutex
-	eventsMu  sync.Mutex
-	mainFrame cdp.FrameID
-	loader    cdp.LoaderID
-	ctx       context.Context
-	cancel    context.CancelFunc
-	id        target.ID
-	requests  []*request
-	uploads   tabUploads
-	byID      map[string]*request
-	console   []string
-}
-type request struct {
-	id, method, url string
-	status          int64
-	bytes           int64
-	finished        bool
+	// tabs holds the pages of runs without a thread, by MCP session; threads holds the
+	// pages kept for conversations, by thread ID.
+	tabs       map[*mcp.ServerSession]*tab
+	threads    map[string]*tab
+	pending    map[target.ID]bool
+	retrying   bool
+	idle       time.Duration
+	closed     bool
+	allowLocal bool
+	actionMu   sync.Mutex
+	actionSubs map[chan Action]struct{}
 }
 
 func New(opts Options) *Server {
-	s := &Server{opts: opts, allowLocal: opts.AllowLocal, state: NotRunning, changed: make(chan struct{}), tabs: make(map[*mcp.ServerSession]*tab)}
+	s := &Server{opts: opts, allowLocal: opts.AllowLocal, state: NotRunning, changed: make(chan struct{}), tabs: make(map[*mcp.ServerSession]*tab), threads: make(map[string]*tab), pending: make(map[target.ID]bool), idle: BrowserConversationIdle, actionSubs: make(map[chan Action]struct{})}
 	s.networkPolicy = networkPolicy{resolver: dialTimeResolver{}, restricted: func(dst netip.AddrPort) bool { return restrictedAddress(dst.Addr()) }}
 	if opts.ProfileDir != "" {
 		s.state = Idle
@@ -133,8 +119,19 @@ func (s *Server) setState(v State) {
 	}
 }
 
-// AgentTabs is the number of tabs open for agent sessions. Changes fires when it changes.
-func (s *Server) AgentTabs() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.tabs) }
+// AgentTabs is the number of agent pages that a run holds now. A conversation's page that no
+// run holds is listed by Pages only. Changes fires when it changes.
+func (s *Server) AgentTabs() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.tabs)
+	for _, t := range s.threads {
+		if t.session != nil {
+			n++
+		}
+	}
+	return n
+}
 
 // notifyLocked wakes the receivers of Changes. Called with s.mu held.
 func (s *Server) notifyLocked() {
@@ -295,6 +292,7 @@ func (s *Server) connect(endpoint string, done chan struct{}, wait time.Duration
 		s.conn = c
 		s.connCancel = cc
 		s.allocCancel = ac
+		s.connectedLocked(c)
 		s.setState(Connected)
 	} else {
 		cc()
@@ -329,13 +327,7 @@ func (s *Server) connect(endpoint string, done chan struct{}, wait time.Duration
 			} else {
 				s.setState(Refused)
 			}
-			for session, t := range s.tabs {
-				t.cancel()
-				t.mu.Lock()
-				t.uploads.clear()
-				t.mu.Unlock()
-				delete(s.tabs, session)
-			}
+			s.connectionLostLocked()
 		}
 		s.mu.Unlock()
 		cc()
@@ -377,83 +369,6 @@ func (s *Server) connected(ctx context.Context) error {
 		return browserError("Chrome is not running or remote debugging is off")
 	}
 }
-func (s *Server) page(session *mcp.ServerSession) (*tab, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.conn == nil {
-		return nil, browserError("Chrome is not connected")
-	}
-	if t := s.tabs[session]; t != nil {
-		return t, nil
-	}
-	yes := true
-	params := target.CreateTargetParams{URL: "about:blank", Background: &yes}
-	if s.opts.ProfileDir != "" {
-		params.NewWindow = &yes
-		params.WindowState = target.WindowStateMinimized
-	}
-	r, err := chromedp.CallBrowser(s.conn, target.CreateTarget, params)
-	if err != nil {
-		return nil, browserError("Could not open a Chrome tab")
-	}
-	t := &tab{id: r.TargetID, guarded: s.opts.ProfileDir != "" && !s.opts.AllowLocal, byID: make(map[string]*request)}
-	t.ctx, t.cancel = chromedp.NewContext(s.conn, chromedp.WithTargetID(t.id), chromedp.WithDetachOnCancel(), chromedp.WithListener(t.event))
-	if err := chromedp.Do(t.ctx, chromedp.Func(func(ctx context.Context, target *chromedp.Target) error {
-		_, err := cdp.Call(ctx, target, emulation.SetFocusEmulationEnabled, emulation.SetFocusEmulationEnabledParams{Enabled: true})
-		if err != nil {
-			return err
-		}
-		tree, err := cdp.Call(ctx, target, page.GetFrameTree, cdp.Empty{})
-		if err != nil {
-			return err
-		}
-		t.eventsMu.Lock()
-		t.mainFrame = tree.FrameTree.Frame.ID
-		t.eventsMu.Unlock()
-		return nil
-	})); err != nil {
-		t.cancel()
-		_, _ = chromedp.CallBrowser(s.conn, target.CloseTarget, target.CloseTargetParams{TargetID: t.id})
-		return nil, browserError("Could not attach to the Chrome tab")
-	}
-	s.tabs[session] = t
-	s.notifyLocked()
-	detached, err := chromedp.Detached(t.ctx)
-	if err != nil {
-		s.closeTabLocked(session, t)
-		return nil, err
-	}
-	go func() {
-		select {
-		case <-detached:
-			s.closeTab(session, t)
-		case <-t.ctx.Done():
-		}
-	}()
-	go func() { _ = session.Wait(); s.closeTab(session, t) }()
-	return t, nil
-}
-func (s *Server) closeTab(session *mcp.ServerSession, t *tab) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closeTabLocked(session, t)
-}
-func (s *Server) closeTabLocked(session *mcp.ServerSession, t *tab) {
-	if s.tabs[session] != t {
-		return
-	}
-	delete(s.tabs, session)
-	s.notifyLocked()
-	t.cancel()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.uploads.clear()
-	if s.conn != nil {
-		ctx, cancel := context.WithTimeout(s.conn, 5*time.Second)
-		defer cancel()
-		_, _ = chromedp.CallBrowser(ctx, target.CloseTarget, target.CloseTargetParams{TargetID: t.id})
-	}
-}
 func (s *Server) Close() {
 	if s.opts.ProfileDir != "" {
 		s.managedMu.Lock()
@@ -465,18 +380,9 @@ func (s *Server) Close() {
 		return
 	}
 	s.closed = true
-	for session, t := range s.tabs {
-		delete(s.tabs, session)
-		t.cancel()
-		t.mu.Lock()
-		t.uploads.clear()
-		if s.conn != nil {
-			ctx, cancel := context.WithTimeout(s.conn, 5*time.Second)
-			_, _ = chromedp.CallBrowser(ctx, target.CloseTarget, target.CloseTargetParams{TargetID: t.id})
-			cancel()
-		}
-		t.mu.Unlock()
-	}
+	s.mu.Unlock()
+	s.closeAll()
+	s.mu.Lock()
 	if s.process != nil && s.conn != nil && s.process.cmd.Process.Pid == s.identity.PID {
 		s.closeManagedChrome()
 	}

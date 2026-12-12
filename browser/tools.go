@@ -18,6 +18,7 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/plori-ai/plori-device/core"
 	"github.com/plori-ai/plori-device/devicewire"
 )
 
@@ -109,13 +110,7 @@ func (s *Server) addTools() {
 
 func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, name string, a arguments) *mcp.CallToolResult {
 	if s.opts.ProfileDir != "" && name == devicewire.ToolBrowserClose {
-		s.mu.Lock()
-		t := s.tabs[session]
-		s.mu.Unlock()
-		if t != nil {
-			s.closeTab(session, t)
-		}
-		return result("All browser tabs closed.", false)
+		return s.closeTool(ctx, session)
 	}
 	if name == devicewire.ToolBrowserNavigate || name == devicewire.ToolBrowserReadPage {
 		if err := s.checkURL(a.URL); err != nil {
@@ -126,20 +121,16 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 		return result("Error: "+displayError(err), true)
 	}
 	if name == devicewire.ToolBrowserClose {
-		s.mu.Lock()
-		t := s.tabs[session]
-		s.mu.Unlock()
-		if t != nil {
-			s.closeTab(session, t)
-		}
-		return result("All browser tabs closed.", false)
+		return s.closeTool(ctx, session)
 	}
-	t, err := s.page(session)
+	t, err := s.page(ctx, session)
 	if err != nil {
 		return result("Error: "+displayError(err), true)
 	}
+	defer s.done(t)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.claim(t.ctx, session)
 	callCtx, cancel := context.WithCancel(t.ctx)
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
@@ -163,6 +154,24 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 		return result("Error: Chrome connection was lost; turn remote debugging on and allow the connection", true)
 	}
 	return result(text, false)
+}
+
+// closeTool closes the page of the calling run: its conversation's page, or its own page for a
+// run without a thread.
+func (s *Server) closeTool(ctx context.Context, session *mcp.ServerSession) *mcp.CallToolResult {
+	scope, _ := core.RunScopeFrom(ctx)
+	s.mu.Lock()
+	t := s.tabs[session]
+	if scope.ThreadID != "" {
+		t = s.threads[scope.ThreadID]
+	}
+	s.mu.Unlock()
+	if t != nil {
+		if err := s.closePage(t, nil); err != nil {
+			return result("Error: "+displayError(err), true)
+		}
+	}
+	return result("All browser tabs closed.", false)
 }
 
 func (s *Server) checkURL(raw string) error {
@@ -221,9 +230,28 @@ func numericIP(host string) netip.Addr {
 	}
 	return netip.AddrFrom4([4]byte{byte(address >> 24), byte(address >> 16), byte(address >> 8), byte(address)})
 }
+
+// navigationEvent asks for a fresh read of the page's URL, title and history after a
+// navigation of the main frame. Called with t.eventsMu held.
+func (t *tab) navigationEvent(e any) {
+	switch x := e.(type) {
+	case *page.EventFrameNavigated:
+		if x.Frame != nil && x.Frame.ID == t.mainFrame {
+			t.kickHistory()
+		}
+	case *page.EventNavigatedWithinDocument:
+		if x.FrameID == t.mainFrame {
+			t.kickHistory()
+		}
+	case *page.EventDomContentEventFired, *page.EventLoadEventFired:
+		t.kickHistory()
+	}
+}
+
 func (t *tab) event(e any) {
 	t.eventsMu.Lock()
 	defer t.eventsMu.Unlock()
+	t.navigationEvent(e)
 	switch x := e.(type) {
 	case *network.EventRequestWillBeSent:
 		if x.Type == network.ResourceTypeDocument && x.FrameID == t.mainFrame {
@@ -295,11 +323,15 @@ func (t *tab) call(ctx context.Context, name string, a arguments) (string, error
 		}
 		return runBrowserScript(ctx, devicewire.BrowserDeviceDescribeScript)
 	case devicewire.ToolBrowserScroll:
+		t.point(ctx, ActionScroll, "")
 		return runBrowserScript(ctx, devicewire.BrowserScrollScript)
 	case devicewire.ToolBrowserSettle, devicewire.ToolBrowserDownloadInfo, devicewire.ToolBrowserExpand:
 		script, err := devicewire.BrowserTargetScript(name, a.Selector)
 		if err != nil {
 			return "", err
+		}
+		if name == devicewire.ToolBrowserExpand {
+			t.point(ctx, ActionClick, a.Selector)
 		}
 		return runBrowserScript(ctx, script)
 	case devicewire.ToolBrowserNetworkRequests:
@@ -441,6 +473,11 @@ func (t *tab) action(ctx context.Context, name string, a arguments) (string, err
 			return "", errors.New(strings.TrimPrefix(devicewire.BrowserElementNotFound(a.Selector), "Error: "))
 		}
 	}
+	kind := ActionType
+	if name == devicewire.ToolBrowserClick {
+		kind = ActionClick
+	}
+	t.point(ctx, kind, a.Selector)
 	switch name {
 	case devicewire.ToolBrowserClick:
 		waitForFrames(ctx)

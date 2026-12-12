@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ type desktopFixture struct {
 	conn *websocket.Conn
 	ctx  context.Context
 	core *Core
+	// stop ends Run and waits for it to return.
+	stop func()
 }
 
 func newDesktopFixture(t *testing.T, configure func(*Core)) *desktopFixture {
@@ -54,8 +57,10 @@ func newDesktopFixture(t *testing.T, configure func(*Core)) *desktopFixture {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	f := &desktopFixture{conn, ctx, c}
-	t.Cleanup(func() { cancel(); close(closed); <-finished; srv.Close() })
+	var once sync.Once
+	stop := func() { once.Do(func() { cancel(); <-finished }) }
+	f := &desktopFixture{conn, ctx, c, stop}
+	t.Cleanup(func() { stop(); close(closed); srv.Close() })
 	return f
 }
 func (f *desktopFixture) send(t *testing.T, frame devicewire.Frame) {

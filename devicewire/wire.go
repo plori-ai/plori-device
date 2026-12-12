@@ -243,6 +243,10 @@ type Frame struct {
 	// Server and RunID are set on a request frame; RunID also on a release frame.
 	Server Server `json:"server,omitempty"`
 	RunID  string `json:"run_id,omitempty"`
+	// ThreadID is the conversation the run belongs to, on request frames. The control plane
+	// sets it from the run record; the device keeps a conversation's browser page across runs
+	// by it. Empty for a run without a thread and from a control plane older than this field.
+	ThreadID string `json:"thread_id,omitempty"`
 	// Payload is one JSON-RPC 2.0 message, on request and response frames.
 	Payload json.RawMessage `json:"payload,omitempty"`
 }

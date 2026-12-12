@@ -44,6 +44,57 @@ type Core struct {
 	sessions         map[sessionKey]*rpcSession
 	stopped          map[sessionKey]bool
 	releasing        map[string]bool
+	ended            map[devicewire.Server]chan struct{}
+}
+
+// RunScope describes the run that a device MCP session serves. A server reads it from the
+// context of a tool call with RunScopeFrom.
+type RunScope struct {
+	RunID string
+	// ThreadID is the conversation of the run, from the run's first request frame. It is empty
+	// for a run without a thread and from a control plane that does not send it.
+	ThreadID string
+	// Ended is closed when the device ends agent work on the server: Stop, the server
+	// switched off, sign-out, revocation or the end of Run. State a server keeps across runs,
+	// such as a conversation's browser page, ends with it.
+	Ended <-chan struct{}
+}
+
+type runScopeKey struct{}
+
+// WithRunScope returns ctx carrying scope.
+func WithRunScope(ctx context.Context, scope RunScope) context.Context {
+	return context.WithValue(ctx, runScopeKey{}, scope)
+}
+
+// RunScopeFrom returns the run scope carried by ctx.
+func RunScopeFrom(ctx context.Context) (RunScope, bool) {
+	scope, ok := ctx.Value(runScopeKey{}).(RunScope)
+	return scope, ok
+}
+
+// endedLocked returns the channel that closes when agent work on server ends. Called with c.mu held.
+func (c *Core) endedLocked(server devicewire.Server) chan struct{} {
+	if c.ended == nil {
+		c.ended = make(map[devicewire.Server]chan struct{})
+	}
+	ch := c.ended[server]
+	if ch == nil {
+		ch = make(chan struct{})
+		c.ended[server] = ch
+	}
+	return ch
+}
+
+// endLocked closes the ended channel of server, or of every server when all is true. Called
+// with c.mu held.
+func (c *Core) endLocked(server devicewire.Server, all bool) {
+	for name, ch := range c.ended {
+		if all || name == server {
+			close(ch)
+			delete(c.ended, name)
+		}
+	}
 }
 
 func (c *Core) Register(name devicewire.Server, server *mcp.Server) {
@@ -61,6 +112,11 @@ func (c *Core) SetSettings(s Settings) {
 			c.stopSession(key)
 		}
 	}
+	for name := range c.ended {
+		if c.settings.Enabled(name) && !s.Enabled(name) {
+			c.endLocked(name, false)
+		}
+	}
 	c.settings = s
 	if c.changed != nil {
 		select {
@@ -70,6 +126,8 @@ func (c *Core) SetSettings(s Settings) {
 	}
 	c.mu.Unlock()
 }
+
+// StopServer stops every run on the server and ends the state the server keeps across runs.
 func (c *Core) StopServer(name devicewire.Server) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -78,6 +136,7 @@ func (c *Core) StopServer(name devicewire.Server) {
 			c.stopSession(key)
 		}
 	}
+	c.endLocked(name, false)
 }
 
 func (c *Core) stopSession(key sessionKey) {
@@ -371,6 +430,7 @@ func (c *Core) closeSessions() {
 		c.leases.releaseTarget(key.server, key.run)
 		c.closeSession(key)
 	}
+	c.endLocked("", true)
 }
 
 func (c *Core) closeSession(key sessionKey) {
@@ -540,7 +600,8 @@ func (c *Core) requestSession(ctx context.Context, f devicewire.Frame) (*rpcSess
 	session := c.sessions[key]
 	if session == nil {
 		var err error
-		session, err = newSession(ctx, srv)
+		scope := RunScope{RunID: f.RunID, ThreadID: f.ThreadID, Ended: c.endedLocked(f.Server)}
+		session, err = newSession(WithRunScope(ctx, scope), srv)
 		if err != nil {
 			c.leases.releaseTarget(key.server, key.run)
 			return nil, nil, nil, "", err

@@ -39,7 +39,7 @@ func TestDesktopReconnectSession(t *testing.T) {
 		t.Helper()
 		select {
 		case conn := <-connections:
-			f := &desktopFixture{conn, ctx, c}
+			f := &desktopFixture{conn: conn, ctx: ctx, core: c}
 			if hello := f.recv(t); hello.Type != devicewire.FrameHello {
 				t.Fatalf("hello %+v", hello)
 			}
@@ -131,7 +131,7 @@ func TestDesktopDisconnectCancelsRequest(t *testing.T) {
 		t.Helper()
 		select {
 		case conn := <-connections:
-			f := &desktopFixture{conn, ctx, core}
+			f := &desktopFixture{conn: conn, ctx: ctx, core: core}
 			_ = f.recv(t)
 			return f
 		case <-ctx.Done():
