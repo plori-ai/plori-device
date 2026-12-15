@@ -157,6 +157,7 @@ const (
 	PhoneActionFailed     PhoneErrorCode = "action_failed"
 	PhoneScreenAsleep     PhoneErrorCode = "screen_asleep"
 	PhoneScreenUnreadable PhoneErrorCode = "screen_unreadable"
+	PhoneLocked           PhoneErrorCode = "locked"
 	PhoneAppUnavailable   PhoneErrorCode = "app_unavailable"
 )
 

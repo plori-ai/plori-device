@@ -4,6 +4,12 @@ import "testing"
 
 func TestValidReturnURI(t *testing.T) {
 	for raw, want := range map[string]bool{
+		"https://plori.ai/app/connection-return":                      true,
+		"https://plori.ai/app/callback":                               false,
+		"https://plori.ai/app/connection-return?x=1":                  false,
+		"https://plori.ai/app/connection-return#fragment":             false,
+		"https://plori.ai.example.org/app/connection-return":          false,
+		"http://plori.ai/app/connection-return":                       false,
 		"http://127.0.0.1:49152/plori-desktop/connected":              true,
 		"http://127.0.0.1:1024/plori-desktop/connected":               true,
 		"http://127.0.0.1:65535/plori-desktop/connected":              true,

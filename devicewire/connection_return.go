@@ -6,13 +6,15 @@ import (
 )
 
 // The app's window has no browser cookies, so the system browser does the
-// provider consent and returns to the app's loopback listener at
-// http://127.0.0.1:<port> + ConnectionReturnPath with the query
+// provider consent and returns to the desktop app's loopback listener at
+// http://127.0.0.1:<port> + ConnectionReturnPath, or to the mobile app's App Link
+// ConnectionAppReturnURI, with the query
 // ReturnKindParam, ReturnStateParam and ReturnClaimParam, or ReturnKindParam and
 // ReturnErrorParam. The app then completes the authorization at ConnectionClaimPath with its
 // own session key; the control plane accepts the claim only from the account that started it.
 const (
-	ConnectionReturnPath = "/plori-desktop/connected"
+	ConnectionReturnPath   = "/plori-desktop/connected"
+	ConnectionAppReturnURI = "https://plori.ai/app/connection-return"
 	// ConnectionClaimPath (POST) takes ConnectionClaimRequest and answers ConnectionClaimResponse.
 	ConnectionClaimPath = "/v1/oauth/return/claim"
 
@@ -48,9 +50,11 @@ type ConnectionClaimResponse struct {
 	ManageURL string `json:"manage_url,omitempty"`
 }
 
-// ValidReturnURI reports whether raw is a loopback return address of the app:
-// http://127.0.0.1:<port>/plori-desktop/connected with a port from 1024 to 65535 and nothing else.
+// ValidReturnURI accepts the mobile App Link or a desktop loopback return address.
 func ValidReturnURI(raw string) bool {
+	if raw == ConnectionAppReturnURI {
+		return true
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 		return false

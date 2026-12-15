@@ -38,9 +38,10 @@ func AgentReleasePath(deviceID string) string {
 // scope, and exchanges the resulting access token at RegisterPath. A token of this client
 // is accepted at RegisterPath only.
 const (
-	OAuthClientID    = "plori-desktop"
-	OAuthScope       = "device"
-	OAuthRedirectURI = "http://127.0.0.1/plori-desktop/pairing"
+	OAuthClientID       = "plori-desktop"
+	OAuthScope          = "device"
+	OAuthRedirectURI    = "http://127.0.0.1/plori-desktop/pairing"
+	OAuthAppRedirectURI = "https://plori.ai/app/callback"
 	// CredentialPrefix starts every device credential.
 	CredentialPrefix = "plori_dev_"
 )
@@ -273,6 +274,8 @@ const (
 	ClientDesktopApp = "desktop-app"
 	// ClientCLI is `plori desktop`; it reports the plori CLI version.
 	ClientCLI = "cli"
+	// ClientAndroidApp is the Plori Android app; its versions come from the android-v<semver> tags.
+	ClientAndroidApp = "android-app"
 )
 
 // Validate checks the fields a frame of its type requires.
