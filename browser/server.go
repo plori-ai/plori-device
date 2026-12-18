@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -181,21 +180,7 @@ func profile(name string) (string, error) {
 	if !ok {
 		return "", errors.New("unknown browser")
 	}
-	switch runtime.GOOS {
-	case "darwin":
-		return filepath.Join(h, "Library/Application Support", p[0]), nil
-	case "windows":
-		return filepath.Join(os.Getenv("LOCALAPPDATA"), filepath.FromSlash(p[2])), nil
-	default:
-		root := os.Getenv("CHROME_CONFIG_HOME")
-		if root == "" {
-			root = os.Getenv("XDG_CONFIG_HOME")
-		}
-		if root == "" {
-			root = filepath.Join(h, ".config")
-		}
-		return filepath.Join(root, p[1]), nil
-	}
+	return profilePath(h, p), nil
 }
 func (s *Server) portFile() (string, string, error) {
 	dir := s.opts.UserDataDir

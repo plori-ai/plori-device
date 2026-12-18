@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -20,9 +22,10 @@ import (
 )
 
 type desktopFixture struct {
-	conn *websocket.Conn
-	ctx  context.Context
-	core *Core
+	conn        *websocket.Conn
+	connections <-chan *websocket.Conn
+	ctx         context.Context
+	core        *Core
 	// stop ends Run and waits for it to return.
 	stop func()
 }
@@ -59,7 +62,7 @@ func newDesktopFixture(t *testing.T, configure func(*Core)) *desktopFixture {
 	}
 	var once sync.Once
 	stop := func() { once.Do(func() { cancel(); <-finished }) }
-	f := &desktopFixture{conn, ctx, c, stop}
+	f := &desktopFixture{conn: conn, connections: accepted, ctx: ctx, core: c, stop: stop}
 	t.Cleanup(func() { stop(); close(closed); srv.Close() })
 	return f
 }
@@ -339,9 +342,8 @@ func TestDesktopPayloadLimit(t *testing.T) {
 	}
 	oversized := desktopCall("large", fmt.Sprintf(`{"value":%q}`, strings.Repeat("x", devicewire.MaxPayloadBytes)))
 	f.request(t, devicewire.ServerBrowser, "one", "oversized", oversized)
-	var response devicewire.Frame
-	if err := wsjson.Read(f.ctx, f.conn, &response); err == nil {
-		t.Fatalf("oversized request accepted: %+v", response)
+	if _, response, err := f.conn.Read(f.ctx); !errors.Is(err, io.EOF) || f.ctx.Err() != nil {
+		t.Fatalf("oversized request: want peer disconnect, got response %q, read error %v, context error %v", response, err, f.ctx.Err())
 	}
 }
 

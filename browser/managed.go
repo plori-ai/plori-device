@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"time"
 
 	"github.com/coder/websocket"
@@ -51,25 +49,7 @@ func chromeExecutable(explicit string) (string, error) {
 		}
 		return p, nil
 	}
-	var paths []string
-	switch runtime.GOOS {
-	case "darwin":
-		home, _ := os.UserHomeDir()
-		for _, app := range []string{"Google Chrome.app/Contents/MacOS/Google Chrome", "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta", "Chromium.app/Contents/MacOS/Chromium", "Brave Browser.app/Contents/MacOS/Brave Browser", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"} {
-			paths = append(paths, filepath.Join("/Applications", app), filepath.Join(home, "Applications", app))
-		}
-	case "windows":
-		for _, app := range []string{`Google\Chrome\Application\chrome.exe`, `Google\Chrome Beta\Application\chrome.exe`, `Chromium\Application\chrome.exe`, `BraveSoftware\Brave-Browser\Application\brave.exe`, `Microsoft\Edge\Application\msedge.exe`} {
-			for _, root := range []string{os.Getenv("PROGRAMFILES"), os.Getenv("PROGRAMFILES(X86)"), os.Getenv("LOCALAPPDATA")} {
-				if root != "" {
-					paths = append(paths, filepath.Join(root, app))
-				}
-			}
-		}
-	default:
-		paths = []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"}
-	}
-	for _, p := range paths {
+	for _, p := range browserPaths() {
 		if found, err := exec.LookPath(p); err == nil {
 			return found, nil
 		}
@@ -192,7 +172,7 @@ func (s *Server) startManaged(ctx context.Context) error {
 	args = append(args, s.testChromeArgs...)
 	cmd := exec.Command(bin, args...)
 	var stderr chromeStartupStderr
-	if runtime.GOOS == "linux" {
+	if captureSandboxError {
 		cmd.Stderr = &stderr
 		cmd.WaitDelay = time.Second
 	}
@@ -229,7 +209,7 @@ func (s *Server) startManaged(ctx context.Context) error {
 		select {
 		case <-p.done:
 			if !cmd.ProcessState.Success() && stderr.noSandbox {
-				return s.managedFailure(FailedToStart, browserError("Chrome could not start its sandbox on this computer. Install Google Chrome or your distribution's Chromium package, or set its path as the Chrome executable."))
+				return s.managedFailure(FailedToStart, browserError(s.BrowserName()+" could not start its sandbox on this computer. Install Google Chrome or your distribution’s Chromium package."))
 			}
 			return s.managedFailure(FailedToStart, browserError("Chrome could not start. The Plori profile may already be open without remote debugging; close that Chrome window and try again"))
 		case <-ctx.Done():

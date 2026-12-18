@@ -57,3 +57,5 @@ func TestKeychainRead(t *testing.T) {
 		t.Fatal("password did not match")
 	}
 }
+
+const usesKeychain = true

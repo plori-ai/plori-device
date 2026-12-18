@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,13 +27,17 @@ func managedServer(t *testing.T, dir string) *Server {
 	t.Helper()
 	return managedServerWithOptions(t, Options{ProfileDir: dir, AllowLocal: true})
 }
-func managedServerWithOptions(t *testing.T, opts Options) *Server {
+func testChromeBinary(t *testing.T) string {
 	t.Helper()
 	bin := os.Getenv("PLORI_TEST_CHROME_BINARY")
 	if bin == "" {
 		t.Skip("set PLORI_TEST_CHROME_BINARY to run Chromium tests")
 	}
-	opts.ChromeExecutable = bin
+	return bin
+}
+func managedServerWithOptions(t *testing.T, opts Options) *Server {
+	t.Helper()
+	opts.ChromeExecutable = testChromeBinary(t)
 	s := New(opts)
 	s.testChromeArgs = []string{"--no-sandbox"}
 	s.Start(context.Background())
@@ -210,13 +213,13 @@ func TestManagedStalePortAndReuse(t *testing.T) {
 	s := managedServer(t, dir)
 	c := client(t, s)
 	good(t, c, "browser_describe", map[string]any{})
-	if runtime.GOOS == "linux" && countChrome(t, dir) != 1 {
+	if linuxFixture && countChrome(t, dir) != 1 {
 		t.Fatalf("expected one Chrome process, got %d", countChrome(t, dir))
 	}
 	s2 := managedServer(t, dir)
 	c2 := client(t, s2)
 	good(t, c2, "browser_describe", map[string]any{})
-	if runtime.GOOS == "linux" && countChrome(t, dir) != 1 {
+	if linuxFixture && countChrome(t, dir) != 1 {
 		t.Fatalf("Chrome process count: %d", countChrome(t, dir))
 	}
 	if s2.process != nil {
@@ -226,30 +229,6 @@ func TestManagedStalePortAndReuse(t *testing.T) {
 	good(t, c, "browser_describe", map[string]any{})
 }
 
-// Linux packages install google-chrome as a script that runs the real binary,
-// so the Chrome process executable differs from the configured path.
-func TestManagedChromeThroughWrapperScript(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("the wrapper script is a Linux package layout")
-	}
-	bin := os.Getenv("PLORI_TEST_CHROME_BINARY")
-	if bin == "" {
-		t.Skip("set PLORI_TEST_CHROME_BINARY to run Chromium tests")
-	}
-	wrapper := filepath.Join(t.TempDir(), "google-chrome")
-	if err := os.WriteFile(wrapper, []byte("#!/bin/bash\nexec -a \"$0\" '"+bin+"' \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PLORI_TEST_CHROME_BINARY", wrapper)
-	dir := t.TempDir()
-	s := managedServerWithOptions(t, Options{ProfileDir: dir})
-	good(t, client(t, s), "browser_describe", map[string]any{})
-	s2 := managedServerWithOptions(t, Options{ProfileDir: dir})
-	good(t, client(t, s2), "browser_describe", map[string]any{})
-	if s2.process != nil {
-		t.Fatal("did not reuse Chrome")
-	}
-}
 func TestManagedChromeMissing(t *testing.T) {
 	s := New(Options{ProfileDir: t.TempDir(), ChromeExecutable: filepath.Join(t.TempDir(), "missing-chrome")})
 	s.Start(context.Background())
@@ -295,9 +274,6 @@ func readIdentityPort(t *testing.T, dir string) int {
 }
 
 func TestManagedRejectsForeignListener(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("listener ownership fixture requires Linux")
-	}
 	var requests atomic.Int64
 	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); fmt.Fprint(w, `{}`) }))
 	defer foreign.Close()

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -72,10 +71,6 @@ func FuzzDecrypt(f *testing.F) {
 	f.Add([]byte("v10data"), []byte("password"), "example.com", 24)
 	f.Fuzz(func(t *testing.T, b, k []byte, host string, version int) { _, _ = decrypt(b, k, host, version) })
 }
-func FuzzParser(f *testing.F) {
-	f.Add([]byte("A1|42\n"))
-	f.Fuzz(func(t *testing.T, b []byte) { _, _ = parse(b, 2) })
-}
 
 type rejectDestination struct{ secret string }
 
@@ -84,11 +79,17 @@ func (d rejectDestination) SetCookies(context.Context, []*network.CookieParam) e
 }
 
 func TestChromiumImport(t *testing.T) {
+	if !importSupported {
+		if _, err := Profiles("chrome"); !errors.Is(err, ErrUnsupported) {
+			t.Fatal(err)
+		}
+		return
+	}
 	bin := os.Getenv("PLORI_TEST_CHROME_BINARY")
 	if bin == "" {
 		t.Skip("PLORI_TEST_CHROME_BINARY is unset")
 	}
-	if runtime.GOOS == "darwin" && os.Getenv("PLORI_TEST_KEYCHAIN") != "1" {
+	if usesKeychain && os.Getenv("PLORI_TEST_KEYCHAIN") != "1" {
 		t.Skip("on macOS the import reads Chrome Safe Storage from the Keychain; set PLORI_TEST_KEYCHAIN=1 to run it")
 	}
 	const secret = "private-test-cookie-value-4381"

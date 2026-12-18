@@ -9,9 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -38,14 +36,14 @@ func startChrome(t *testing.T, dir string) *chromeFixture {
 		t.Skip("set PLORI_TEST_CHROME_BINARY to a Chrome or Chromium executable (and install xvfb-run on Linux) to run this")
 	}
 	name, args := bin, []string{"--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--remote-debugging-port=0", "--user-data-dir=" + dir, "data:text/html,ExistingOne<title>LoadedOne</title>", "data:text/html,ExistingTwo<title>LoadedTwo</title>"}
-	if runtime.GOOS == "linux" {
+	if linuxFixture {
 		if _, err := exec.LookPath("xvfb-run"); err != nil {
 			t.Fatalf("xvfb-run unavailable: %v", err)
 		}
 		name, args = "xvfb-run", append([]string{"-a", bin}, args...)
 	}
 	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureFixture(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +79,7 @@ func (f *chromeFixture) stop() {
 		f.alloc = nil
 	}
 	if f.cmd != nil {
-		_ = syscall.Kill(-f.cmd.Process.Pid, syscall.SIGKILL)
+		killFixture(f.cmd)
 		_ = f.cmd.Wait()
 		f.cmd = nil
 	}

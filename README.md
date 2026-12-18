@@ -13,7 +13,7 @@ Plori Desktop runs as a macOS app. The headless `plori desktop` command uses `co
 
 ## Build and test
 
-Use the Go version in `go.mod`. Install `sqlite3` and Python 3 for the cookie import tests. Run these commands from the module root.
+Use the Go version in `go.mod`. Install Python 3 for the cookie import tests. Run these commands from the module root.
 
 ```sh
 go build ./...

@@ -9,15 +9,14 @@ import (
 	"crypto/sha1" //nolint:gosec // Chrome cookie key derivation uses PBKDF2-HMAC-SHA1.
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,17 +78,8 @@ func Profiles(browser string) ([]Profile, error) {
 	if err != nil {
 		return nil, errors.New("home directory unavailable")
 	}
-	var root string
-	switch runtime.GOOS {
-	case "darwin":
-		root = filepath.Join(home, "Library/Application Support/Google/Chrome")
-	case "linux":
-		config := os.Getenv("XDG_CONFIG_HOME")
-		if !filepath.IsAbs(config) {
-			config = filepath.Join(home, ".config")
-		}
-		root = filepath.Join(config, "google-chrome")
-	default:
+	root := profileRoot(home)
+	if root == "" {
 		return nil, ErrUnsupported
 	}
 	data, err := os.ReadFile(filepath.Join(root, "Local State"))
@@ -201,7 +191,10 @@ func copyFile(src, dst string, required bool) error {
 	}
 	return nil
 }
-func database(profile Profile, fn func(string) error) (result error) {
+func database(ctx context.Context, profile Profile, fn func(*sql.DB) error) (result error) {
+	if !importSupported {
+		return ErrUnsupported
+	}
 	src := filepath.Join(profile.Directory, "Network", "Cookies")
 	if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
 		src = filepath.Join(profile.Directory, "Cookies")
@@ -221,52 +214,51 @@ func database(profile Profile, fn func(string) error) (result error) {
 			return err
 		}
 	}
-	out, err := query(context.Background(), dst, "PRAGMA quick_check;")
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
+	db, err := openSnapshot(dst)
+	if err != nil {
 		return ErrSnapshot
 	}
-	return fn(dst)
+	defer db.Close()
+	var check string
+	if err := db.QueryRowContext(ctx, "PRAGMA quick_check;").Scan(&check); err != nil || check != "ok" {
+		return ErrSnapshot
+	}
+	return fn(db)
 }
 
-// systemTool names a tool that ships with macOS by its fixed path there, so a program earlier
-// on PATH cannot stand in for it and read cookie values or the storage key.
-func systemTool(name string) string {
-	if runtime.GOOS == "darwin" {
-		return "/usr/bin/" + name
-	}
-	return name
-}
-func query(ctx context.Context, db, sql string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, systemTool("sqlite3"), "-readonly", "-batch", "-noheader", db, sql)
-	out, err := cmd.Output()
+func query(ctx context.Context, db *sql.DB, statement string, columns int) ([][]string, error) {
+	rows, err := db.QueryContext(ctx, statement)
 	if err != nil {
 		return nil, ErrSnapshot
 	}
-	return out, nil
-}
-func parse(data []byte, n int) ([][]string, error) {
-	if len(data) == 0 {
-		return nil, nil
+	defer rows.Close()
+	values := make([]sql.NullString, columns)
+	dest := make([]any, columns)
+	for i := range values {
+		dest[i] = &values[i]
 	}
-	lines := bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n"))
-	rows := make([][]string, 0, len(lines))
-	for _, line := range lines {
-		fields := strings.Split(string(line), "|")
-		if len(fields) != n {
-			return nil, errors.New("invalid cookie database output")
+	var result [][]string
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, ErrSnapshot
 		}
-		rows = append(rows, fields)
+		row := make([]string, columns)
+		for i, v := range values {
+			row[i] = v.String
+		}
+		result = append(result, row)
 	}
-	return rows, nil
+	if rows.Err() != nil {
+		return nil, ErrSnapshot
+	}
+	return result, nil
 }
+
 func Sites(profile Profile) ([]Site, error) {
 	var sites []Site
-	err := database(profile, func(db string) error {
-		out, e := query(context.Background(), db, "SELECT hex(host_key),count(*) FROM cookies GROUP BY host_key;")
-		if e != nil {
-			return e
-		}
-		rows, e := parse(out, 2)
+	ctx := context.Background()
+	err := database(ctx, profile, func(db *sql.DB) error {
+		rows, e := query(ctx, db, "SELECT hex(host_key),count(*) FROM cookies GROUP BY host_key;", 2)
 		if e != nil {
 			return e
 		}
@@ -310,10 +302,7 @@ func decrypt(encrypted, key []byte, host string, version int) ([]byte, error) {
 	if len(encrypted) < 3 {
 		return nil, errors.New("cannot decrypt cookie")
 	}
-	if string(encrypted[:3]) == "v11" {
-		return nil, ErrLinuxKeyring
-	}
-	if string(encrypted[:3]) != "v10" || len(encrypted[3:]) == 0 || len(encrypted[3:])%aes.BlockSize != 0 {
+	if prefix := string(encrypted[:3]); (prefix != "v10" && prefix != "v11") || len(encrypted[3:]) == 0 || len(encrypted[3:])%aes.BlockSize != 0 {
 		return nil, errors.New("cannot decrypt cookie")
 	}
 	block, err := aes.NewCipher(key)
@@ -341,24 +330,15 @@ func decrypt(encrypted, key []byte, host string, version int) ([]byte, error) {
 	}
 	return plain, nil
 }
-func key(ctx context.Context) ([]byte, error) {
-	switch runtime.GOOS {
-	case "linux":
-		return derive([]byte("peanuts"), 1), nil
-	case "darwin":
-		password, err := readKeychain("Chrome Safe Storage")
-		if err != nil {
-			return nil, err
-		}
-		return derive(password, 1003), nil
-	default:
-		return nil, ErrUnsupported
-	}
-}
+
+// keyLoader returns the key for cookies whose encrypted value starts with prefix ("v10" or "v11").
+// ErrLinuxKeyring means that prefix cannot be read; those cookies are skipped.
+type keyLoader func(ctx context.Context, prefix string) ([]byte, error)
+
 func Import(ctx context.Context, profile Profile, sites []string, dest Destination) (Result, error) {
 	return importWithKey(ctx, profile, sites, dest, key)
 }
-func importWithKey(ctx context.Context, profile Profile, sites []string, dest Destination, loadKey func(context.Context) ([]byte, error)) (Result, error) {
+func importWithKey(ctx context.Context, profile Profile, sites []string, dest Destination, loadKey keyLoader) (Result, error) {
 	result := Result{}
 	if len(sites) == 0 {
 		return result, errors.New("select at least one site")
@@ -375,18 +355,21 @@ func importWithKey(ctx context.Context, profile Profile, sites []string, dest De
 		seen[s] = true
 		result.Sites = append(result.Sites, SiteResult{Site: s, Skipped: map[string]int{}})
 	}
-	err := database(profile, func(db string) error {
+	err := database(ctx, profile, func(db *sql.DB) error {
 		return importDatabase(ctx, db, sites, dest, loadKey, &result)
 	})
 	return result, err
 }
 
-func importDatabase(ctx context.Context, db string, sites []string, dest Destination, loadKey func(context.Context) ([]byte, error), result *Result) error {
-	versionData, e := query(ctx, db, "SELECT value FROM meta WHERE key='version';")
+func importDatabase(ctx context.Context, db *sql.DB, sites []string, dest Destination, loadKey keyLoader, result *Result) error {
+	versionData, e := query(ctx, db, "SELECT value FROM meta WHERE key='version';", 1)
 	if e != nil {
 		return e
 	}
-	version, e := strconv.Atoi(strings.TrimSpace(string(versionData)))
+	if len(versionData) != 1 {
+		return errors.New("invalid cookie database version")
+	}
+	version, e := strconv.Atoi(strings.TrimSpace(versionData[0][0]))
 	if e != nil {
 		return errors.New("invalid cookie database version")
 	}
@@ -398,23 +381,15 @@ func importDatabase(ctx context.Context, db string, sites []string, dest Destina
 		return nil
 	}
 	q := "SELECT hex(host_key),hex(name),hex(value),hex(encrypted_value),hex(path),expires_utc,is_secure,is_httponly,samesite,has_expires,hex(top_frame_site_key),has_cross_site_ancestor,source_scheme,source_port FROM cookies WHERE host_key IN (" + strings.Join(hosts, ",") + ");"
-	out, e := query(ctx, db, q)
-	if e != nil {
-		return e
-	}
-	rows, e := parse(out, 14)
+	rows, e := query(ctx, db, q, 14)
 	if e != nil {
 		return e
 	}
 	return importRows(ctx, rows, sites, version, dest, loadKey, result)
 }
 
-func selectedHosts(ctx context.Context, db string, sites []string) ([]string, error) {
-	hostData, e := query(ctx, db, "SELECT DISTINCT hex(host_key) FROM cookies;")
-	if e != nil {
-		return nil, e
-	}
-	hostRows, e := parse(hostData, 1)
+func selectedHosts(ctx context.Context, db *sql.DB, sites []string) ([]string, error) {
+	hostRows, e := query(ctx, db, "SELECT DISTINCT hex(host_key) FROM cookies;", 1)
 	if e != nil {
 		return nil, e
 	}
@@ -435,10 +410,9 @@ func selectedHosts(ctx context.Context, db string, sites []string) ([]string, er
 	return hosts, nil
 }
 
-func importRows(ctx context.Context, rows [][]string, sites []string, version int, dest Destination, loadKey func(context.Context) ([]byte, error), result *Result) error {
+func importRows(ctx context.Context, rows [][]string, sites []string, version int, dest Destination, loadKey keyLoader, result *Result) error {
 	var e error
-	var secret []byte
-	keyLoaded := false
+	keys := map[string][]byte{}
 	var unsupported bool
 	for _, row := range rows {
 		fields := make([][]byte, 6)
@@ -468,19 +442,21 @@ func importRows(ctx context.Context, rows [][]string, sites []string, version in
 		}
 		value := fields[2]
 		if len(fields[3]) > 0 {
-			if !keyLoaded {
-				secret, e = loadKey(ctx)
-				if e != nil {
+			prefix := string(fields[3][:min(3, len(fields[3]))])
+			secret, loaded := keys[prefix]
+			if !loaded {
+				secret, e = loadKey(ctx, prefix)
+				if e != nil && !errors.Is(e, ErrLinuxKeyring) {
 					return e
 				}
-				keyLoaded = true
+				keys[prefix] = secret
 			}
-			value, e = decrypt(fields[3], secret, host, version)
-			if errors.Is(e, ErrLinuxKeyring) {
+			if secret == nil {
 				item.Skipped["Linux keyring unsupported"]++
 				unsupported = true
 				continue
 			}
+			value, e = decrypt(fields[3], secret, host, version)
 			if e != nil {
 				item.Skipped["could not decrypt"]++
 				continue
@@ -543,10 +519,12 @@ func UserError(err error) error {
 	case errors.Is(err, ErrKeyDenied):
 		return errors.New("access denied in the Keychain prompt")
 	case errors.Is(err, ErrNoAccess):
-		return errors.New("the system denied access to Chrome's files; allow this terminal under System Settings > Privacy & Security > Files and Folders (or Full Disk Access) and try again")
+		return errors.New(accessMessage)
 	case errors.Is(err, ErrSnapshot):
 		return errors.New("chrome's cookie file could not be read; close Chrome and try again")
-	case errors.Is(err, ErrUnsupported), errors.Is(err, ErrLinuxKeyring):
+	case errors.Is(err, ErrLinuxKeyring):
+		return errors.New("sign in to protected sites in Plori’s browser")
+	case errors.Is(err, ErrUnsupported):
 		return errors.New("cookie import is not supported on this system")
 	default:
 		return err

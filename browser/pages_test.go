@@ -261,27 +261,35 @@ func TestCloseClosesPagesTheAgentOpened(t *testing.T) {
 	good(t, c, "browser_navigate", map[string]any{"url": site.URL + "/form"})
 	id := target.ID(onlyPage(t, s, "T").TargetID)
 	st := describe(t, c)
-	opened := 0
-	for i := range st.Elements {
-		if st.Elements[i].Role == "link" {
+	links := 0
+	for i, el := range st.Elements {
+		if el.Role == "link" {
 			good(t, c, "browser_click", map[string]any{"selector": fmt.Sprintf(`[data-plori-el="%d"]`, i)})
-			opened++
+			links++
 		}
 	}
-	var popups []target.ID
+	if links != 2 {
+		t.Fatalf("browser_describe returned %d links, want 2", links)
+	}
+	var popup, noopener target.ID
 	waitFor(t, func() bool {
-		popups = nil
+		popup, noopener = "", ""
 		for pid, info := range liveTargets(t, s) {
-			if info.Type == "page" && pid != id && strings.HasPrefix(info.URL, site.URL) {
-				popups = append(popups, pid)
-				t.Logf("popup %s opener %q url %s", pid, info.OpenerID, info.URL)
+			if info.Type != "page" || pid == id {
+				continue
+			}
+			switch info.URL {
+			case site.URL + "/b":
+				popup = pid
+			case site.URL + "/count":
+				noopener = pid
 			}
 		}
-		return len(popups) == opened
+		return popup != "" && noopener != ""
 	})
 	good(t, c, "browser_close", map[string]any{})
 	live := liveTargets(t, s)
-	for _, pid := range append(popups, id) {
+	for _, pid := range []target.ID{id, popup, noopener} {
 		if live[pid] != nil {
 			t.Errorf("target %s (%s) stayed open", pid, live[pid].URL)
 		}
@@ -588,4 +596,30 @@ func settleScroll(t *testing.T, s *Server, id string) {
 		last = y
 		return stable
 	})
+}
+
+func TestScaledViewEditing(t *testing.T) {
+	s := managedServer(t, filepath.Join(t.TempDir(), "profile"))
+	s.testChromeArgs = append(s.testChromeArgs, "--force-device-scale-factor=1.5")
+	site := testSite(t)
+	c := runClient(t, s, "r1", "T", make(chan struct{}))
+	good(t, c, "browser_navigate", map[string]any{"url": site.URL + "/form"})
+	id := onlyPage(t, s, "T").TargetID
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dimensions := evalOn[[]float64](t, s, id, `[innerWidth,innerHeight,devicePixelRatio]`)
+	var frame ViewFrame
+	err := s.Watch(ctx, id, 320, 240, func(f ViewFrame) { frame = f; cancel() })
+	if !errors.Is(err, context.Canceled) || dimensions[2] != 1.5 || math.Abs(frame.ViewportWidth-dimensions[0]) > 1 || math.Abs(frame.ViewportHeight-dimensions[1]) > 1 {
+		t.Fatalf("frame %vx%v, viewport %v, err %v", frame.ViewportWidth, frame.ViewportHeight, dimensions, err)
+	}
+	evalOn[bool](t, s, id, `(()=>{const i=document.querySelector("input");i.value="abc";i.focus();return true})()`)
+	for _, in := range []ViewInput{{Kind: InputKeyDown, Key: "a", Modifiers: editModifier}, {Kind: InputKeyUp, Key: "a", Modifiers: editModifier}, {Kind: InputInsertText, Text: "x"}} {
+		if err := s.Input(t.Context(), id, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := evalOn[string](t, s, id, `document.querySelector("input").value`); got != "x" {
+		t.Fatalf("edited value %q", got)
+	}
 }

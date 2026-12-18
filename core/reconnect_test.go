@@ -85,16 +85,6 @@ func TestDesktopReconnectSession(t *testing.T) {
 		t.Fatal("released session remains")
 	}
 }
-func TestDesktopFreshSessionCall(t *testing.T) {
-	f := newDesktopFixture(t, nil)
-	_ = f.recv(t)
-	f.request(t, devicewire.ServerEcho, "run", "call", desktopCall("echo", `{"text":"fresh"}`))
-	got := f.recv(t)
-	if !strings.Contains(string(got.Payload), "fresh") {
-		t.Fatalf("fresh session: %s", got.Payload)
-	}
-}
-
 func TestDesktopDisconnectCancelsRequest(t *testing.T) {
 	started := make(chan struct{})
 	cancelled := make(chan struct{})

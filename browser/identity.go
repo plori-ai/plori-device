@@ -7,10 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -69,7 +66,7 @@ func (s *Server) managedEndpoint(closing bool) (string, error) {
 		return "", err
 	}
 	actual, err := filepath.EvalSymlinks(id.Executable)
-	if err != nil || (runtime.GOOS == "windows" && !strings.EqualFold(actual, expected)) || (runtime.GOOS != "windows" && actual != expected) {
+	if err != nil || !samePath(actual, expected) {
 		return "", browserError("Chrome executable does not match")
 	}
 	binary, err := verifyChromeIdentity(id, s.opts.ProfileDir, s.startedChrome(id.PID))
@@ -136,99 +133,5 @@ func verifyChromeIdentity(id chromeIdentity, profile string, started bool) (stri
 	if !ownsLoopbackListener(id.PID, id.Port) {
 		return "", browserError("Chrome debugging port does not belong to the Plori browser")
 	}
-	if runtime.GOOS == "windows" {
-		return id.Binary, verifyWindowsChrome(id, profile)
-	}
-	executable, err := filepath.EvalSymlinks(id.Executable)
-	if err != nil {
-		return "", err
-	}
-	binary := id.Binary
-	if runtime.GOOS == "linux" {
-		actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", id.PID))
-		switch {
-		case err != nil:
-			return "", browserError("Chrome executable does not match")
-		case actual == executable, actual == binary:
-		case started:
-			binary = actual
-		default:
-			return "", browserError("Chrome executable does not match")
-		}
-	} else {
-		out, err := exec.Command("lsof", "-a", "-p", strconv.Itoa(id.PID), "-d", "txt", "-Fn").Output()
-		if err != nil {
-			return "", err
-		}
-		found := false
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.HasPrefix(line, "n") {
-				p, e := filepath.EvalSymlinks(line[1:])
-				if e == nil && p == executable {
-					found = true
-				}
-			}
-		}
-		if !found {
-			return "", browserError("Chrome executable does not match")
-		}
-	}
-	out, err := exec.Command("ps", "-p", strconv.Itoa(id.PID), "-o", "command=").Output()
-	if err != nil {
-		return "", err
-	}
-	line := string(out)
-	flag := "--user-data-dir=" + profile
-	i := strings.Index(line, flag)
-	if i < 0 || (i > 0 && line[i-1] != ' ') || (i+len(flag) < len(line) && line[i+len(flag)] != ' ' && line[i+len(flag)] != '\n') {
-		return "", browserError("Chrome profile does not match")
-	}
-	if id.Proxy != "" {
-		return binary, id.checkGuardFlags(line)
-	}
-	return binary, nil
-}
-
-func ownsLoopbackListener(pid, port int) bool {
-	process := strconv.Itoa(pid)
-	if runtime.GOOS != "windows" {
-		out, err := exec.Command("lsof", "-nP", "-a", "-p", process, fmt.Sprintf("-iTCP@127.0.0.1:%d", port), "-sTCP:LISTEN", "-t").Output()
-		return err == nil && strings.TrimSpace(string(out)) == process
-	}
-	out, err := exec.Command("netstat", "-ano", "-p", "tcp").Output()
-	if err != nil {
-		return false
-	}
-	local := fmt.Sprintf("127.0.0.1:%d", port)
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 5 && f[1] == local && f[3] == "LISTENING" && f[4] == process {
-			return true
-		}
-	}
-	return false
-}
-
-func verifyWindowsChrome(id chromeIdentity, profile string) error {
-	script := fmt.Sprintf("Get-CimInstance Win32_Process -Filter 'ProcessId = %d' | Select-Object ExecutablePath,CommandLine | ConvertTo-Json -Compress", id.PID)
-	output, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
-	if err != nil {
-		return err
-	}
-	var process struct {
-		ExecutablePath string
-		CommandLine    string
-	}
-	if json.Unmarshal(output, &process) != nil || !strings.EqualFold(filepath.Clean(process.ExecutablePath), filepath.Clean(id.Executable)) {
-		return browserError("Chrome executable does not match")
-	}
-	flag := "--user-data-dir=" + profile
-	i := strings.Index(process.CommandLine, flag)
-	if i < 0 || (i > 0 && process.CommandLine[i-1] != ' ' && process.CommandLine[i-1] != '"') || (i+len(flag) < len(process.CommandLine) && process.CommandLine[i+len(flag)] != ' ' && process.CommandLine[i+len(flag)] != '"') {
-		return browserError("Chrome profile does not match")
-	}
-	if id.Proxy != "" {
-		return id.checkGuardFlags(process.CommandLine)
-	}
-	return nil
+	return verifyProcess(id, profile, started)
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"image/jpeg"
-	"runtime"
 	"sync"
 	"time"
 
@@ -315,9 +314,7 @@ var keysByName = func() map[string]*kb.Key {
 	return m
 }()
 
-// macCommands are the editing commands that Chrome on macOS runs for Command shortcuts; a key
-// event from CDP does not run them by itself.
-var macCommands = map[string]string{"a": "selectAll", "c": "copy", "v": "paste", "x": "cut", "z": "undo"}
+var editCommands = map[string]string{"a": "selectAll", "c": "copy", "v": "paste", "x": "cut", "z": "undo"}
 
 func keyEvent(in ViewInput) input.DispatchKeyEventParams {
 	p := input.DispatchKeyEventParams{Key: in.Key, Code: in.Code, Modifiers: int64(in.Modifiers)}
@@ -345,8 +342,8 @@ func keyEvent(in ViewInput) input.DispatchKeyEventParams {
 	} else {
 		p.Type = input.DispatchKeyEventTypeRawKeyDown
 	}
-	if runtime.GOOS == "darwin" && in.Modifiers == ModifierMeta {
-		if cmd := macCommands[in.Key]; cmd != "" {
+	if in.Modifiers == editModifier {
+		if cmd := editCommands[in.Key]; cmd != "" {
 			p.Commands = []string{cmd}
 		}
 	}

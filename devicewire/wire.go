@@ -127,6 +127,8 @@ const (
 )
 
 // RPCCode returns the JSON-RPC error code of c, or 0 for an unknown code.
+func (c ErrorCode) Error() string { return string(c) }
+
 func (c ErrorCode) RPCCode() int {
 	switch c {
 	case ErrDeviceOffline:

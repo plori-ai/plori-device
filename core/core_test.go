@@ -367,3 +367,39 @@ func TestDesktopUpgradeRequired(t *testing.T) {
 		t.Fatalf("credential: %+v, %v", got, err)
 	}
 }
+
+func TestRunAgainOnSameCore(t *testing.T) {
+	hellos := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		var frame devicewire.Frame
+		if wsjson.Read(r.Context(), conn, &frame) == nil && frame.Type == devicewire.FrameHello {
+			hellos <- struct{}{}
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	store := FileStore{Path: filepath.Join(t.TempDir(), "cred")}
+	if err := store.Save(Credential{BaseURL: srv.URL, DeviceID: "d", Secret: "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	c := &Core{Store: store, BaseURL: srv.URL}
+	for i := range 2 {
+		ctx, cancel := context.WithCancel(t.Context())
+		finished := make(chan error, 1)
+		go func() { finished <- c.Run(ctx) }()
+		select {
+		case <-hellos:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("run %d did not connect", i)
+		}
+		cancel()
+		if err := <-finished; err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+	}
+}

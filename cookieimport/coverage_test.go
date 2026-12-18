@@ -1,7 +1,10 @@
+//go:build !windows
+
 package cookieimport
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,11 +23,8 @@ import (
 func TestProfiles(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	root := filepath.Join(home, ".config", "google-chrome")
-	if runtime.GOOS == "darwin" {
-		root = filepath.Join(home, "Library/Application Support/Google/Chrome")
-	}
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	root := profileRoot(home)
 	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -69,15 +68,51 @@ func (d *captureDestination) SetCookies(_ context.Context, c []*network.CookiePa
 func fixture(t *testing.T, rows string) Profile {
 	t.Helper()
 	dir := t.TempDir()
-	db := filepath.Join(dir, "Cookies")
-	sql := `CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,name TEXT,value TEXT,encrypted_value BLOB,path TEXT,expires_utc INTEGER,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,has_expires INTEGER,top_frame_site_key TEXT,has_cross_site_ancestor INTEGER,source_scheme INTEGER,source_port INTEGER); ` + rows
-	cmd := exec.Command("sqlite3", db)
-	cmd.Stdin = strings.NewReader(sql)
-	if err := cmd.Run(); err != nil {
+	schema := `CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,name TEXT,value TEXT,encrypted_value BLOB,path TEXT,expires_utc INTEGER,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,has_expires INTEGER,top_frame_site_key TEXT,has_cross_site_ancestor INTEGER,source_scheme INTEGER,source_port INTEGER); ` + rows
+	db, err := sql.Open("sqlite", filepath.Join(dir, "Cookies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(t.Context(), schema); err != nil {
 		t.Fatal("create fixture failed")
 	}
 	return Profile{Directory: dir}
 }
+
+func TestSnapshotReadOnly(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	profile := fixture(t, "")
+	tmp := filepath.Join(t.TempDir(), "copy ?#%")
+	if err := os.Mkdir(tmp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmp)
+	err = database(t.Context(), profile, func(db *sql.DB) error {
+		var seq int
+		var name, path string
+		if err := db.QueryRow("PRAGMA database_list").Scan(&seq, &name, &path); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(tmp, path)
+		if err != nil || !filepath.IsLocal(rel) || filepath.Base(path) != "Cookies" {
+			t.Fatal("reader opened a file outside the snapshot")
+		}
+		if _, err := db.Exec("CREATE TABLE unexpected(id INTEGER)"); err == nil {
+			t.Fatal("snapshot accepted writes")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEmpty(t, tmp)
+}
+
 func cookieRow(host, name, value string, expires int64, hasExpires int, encrypted, partition string, secure int) string {
 	return fmt.Sprintf("INSERT INTO cookies VALUES('%s','%s','%s',X'%s','/',%d,%d,1,2,%d,'%s',1,2,443);", host, name, value, encrypted, expires, secure, hasExpires, partition)
 }
@@ -88,7 +123,12 @@ func assertEmpty(t *testing.T, dir string) {
 		t.Fatal("private copy remains")
 	}
 }
-func fixtureKey(context.Context) ([]byte, error) { return []byte("fixture-key-1234"), nil }
+func fixtureKey(_ context.Context, prefix string) ([]byte, error) {
+	if prefix == "v11" {
+		return nil, ErrLinuxKeyring
+	}
+	return []byte("fixture-key-1234"), nil
+}
 
 func TestAttributesAndPartialResults(t *testing.T) {
 	const secret = "private-fixture-value"
@@ -139,10 +179,10 @@ func TestImportFailurePrivacyAndCleanup(t *testing.T) {
 	cases := []struct {
 		name    string
 		profile Profile
-		load    func(context.Context) ([]byte, error)
+		load    keyLoader
 		want    error
 	}{
-		{"denied key", encrypted, func(context.Context) ([]byte, error) { return nil, ErrKeyDenied }, ErrKeyDenied},
+		{"denied key", encrypted, func(context.Context, string) ([]byte, error) { return nil, ErrKeyDenied }, ErrKeyDenied},
 		{"keyring", unsupported, fixtureKey, ErrLinuxKeyring},
 		{"corrupt snapshot", Profile{Directory: corrupted}, fixtureKey, ErrSnapshot},
 		{"missing database", Profile{Directory: filepath.Join(t.TempDir(), "missing")}, fixtureKey, ErrSnapshot},
