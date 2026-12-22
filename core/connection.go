@@ -39,6 +39,7 @@ type Core struct {
 	mu               sync.Mutex
 	settings         Settings
 	servers          map[devicewire.Server]*mcp.Server
+	files            FileHost
 	leases           Leases
 	changed          chan struct{}
 	sessions         map[sessionKey]*rpcSession
@@ -53,7 +54,8 @@ type RunScope struct {
 	RunID string
 	// ThreadID is the conversation of the run, from the run's first request frame. It is empty
 	// for a run without a thread and from a control plane that does not send it.
-	ThreadID string
+	ThreadID      string
+	FolderGrantID string
 	// Ended is closed when the device ends agent work on the server: Stop, the server
 	// switched off, sign-out, revocation or the end of Run (relay only). State a server keeps across runs,
 	// such as a conversation's browser page, ends with it.
@@ -118,13 +120,17 @@ func (c *Core) SetSettings(s Settings) {
 		}
 	}
 	c.settings = s
+	c.changedLocked()
+	c.mu.Unlock()
+}
+
+func (c *Core) changedLocked() {
 	if c.changed != nil {
 		select {
 		case c.changed <- struct{}{}:
 		default:
 		}
 	}
-	c.mu.Unlock()
 }
 
 // StopServer stops every run on the server and ends the state the server keeps across runs.
@@ -149,7 +155,7 @@ func (c *Core) hello(id string) devicewire.Frame {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	servers := []devicewire.Server{}
-	for _, n := range []devicewire.Server{devicewire.ServerBrowser, devicewire.ServerAndroid, devicewire.ServerIOS, devicewire.ServerEcho} {
+	for _, n := range []devicewire.Server{devicewire.ServerBrowser, devicewire.ServerAndroid, devicewire.ServerIOS, devicewire.ServerFiles, devicewire.ServerEcho} {
 		if c.enabledServer(n) != nil {
 			servers = append(servers, n)
 		}
@@ -160,7 +166,7 @@ func (c *Core) hello(id string) devicewire.Frame {
 		AppVersion:        c.Version,
 		Platform:          runtime.GOOS,
 		Servers:           servers,
-		BrowserEnableCard: true,
+		BrowserEnableCard: c.files == nil || c.servers[devicewire.ServerBrowser] != nil,
 	}}
 }
 func (c *Core) event(s string) {
@@ -211,11 +217,7 @@ func (c *Core) Run(ctx context.Context) error {
 		}
 		if e != nil {
 			if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-				if e = c.Store.Delete(); e != nil {
-					return fmt.Errorf("delete revoked credential: %w", e)
-				}
-				c.event("revoked")
-				return ErrRevoked
+				return c.rejectCredential()
 			}
 			if ctx.Err() == nil {
 				c.event("offline")
@@ -230,7 +232,10 @@ func (c *Core) Run(ctx context.Context) error {
 				return ErrSuperseded
 			}
 			var closed websocket.CloseError
-			if errors.As(e, &closed) && closed.Code == devicewire.CloseUpgradeRequired {
+			if errors.As(e, &closed) && closed.Code == websocket.StatusPolicyViolation && closed.Reason == "the device is revoked" {
+				return c.rejectCredential()
+			}
+			if closed.Code == devicewire.CloseUpgradeRequired {
 				c.event("upgrade_required")
 				return fmt.Errorf("%w: %s", ErrUpgradeRequired, closed.Reason)
 			}
@@ -253,12 +258,23 @@ func (c *Core) Run(ctx context.Context) error {
 	return nil
 }
 
+func (c *Core) rejectCredential() error {
+	err := c.Store.Delete()
+	c.rejectFiles()
+	if err != nil {
+		return fmt.Errorf("delete revoked credential: %w", err)
+	}
+	c.event("revoked")
+	return ErrRevoked
+}
+
 type sessionKey struct {
 	run    string
 	server devicewire.Server
 	local  bool
 }
 type rpcSession struct {
+	scope      RunScope
 	stopped    atomic.Bool
 	conn       mcp.Connection
 	server     *mcp.ServerSession
@@ -509,6 +525,7 @@ func (d *deviceConnection) write(f devicewire.Frame) error {
 
 func (c *Core) serve(parent context.Context, conn *websocket.Conn, id string) error {
 	ctx, cancel := context.WithCancel(parent)
+	defer c.disconnectFiles()
 	defer cancel()
 	conn.SetReadLimit(devicewire.MaxPayloadBytes + 65536)
 	d := &deviceConnection{core: c, ctx: ctx, parent: parent, conn: conn}
@@ -545,6 +562,16 @@ func (c *Core) serve(parent context.Context, conn *websocket.Conn, id string) er
 
 func (d *deviceConnection) handle(f devicewire.Frame) error {
 	switch f.Type {
+	case devicewire.FrameStopJobs:
+		d.core.mu.Lock()
+		host := d.core.files
+		d.core.mu.Unlock()
+		if host != nil {
+			ids := host.StopJobs(f.FolderGrantID, f.JobIDs)
+			if len(ids) > 0 {
+				return d.write(devicewire.Frame{Type: devicewire.FrameJobsStopped, ID: f.ID, FolderGrantID: f.FolderGrantID, JobIDs: ids})
+			}
+		}
 	case devicewire.FramePing:
 		return d.write(devicewire.Frame{Type: devicewire.FramePong, ID: f.ID})
 	case devicewire.FrameRelease:
@@ -627,13 +654,13 @@ func (c *Core) acquireLocked(key sessionKey) bool {
 }
 
 func (c *Core) enabledServer(server devicewire.Server) *mcp.Server {
-	if c.settings.Enabled(server) || (server == devicewire.ServerEcho && c.Echo) {
+	if server == devicewire.ServerFiles && c.files != nil || c.settings.Enabled(server) || (server == devicewire.ServerEcho && c.Echo) {
 		return c.servers[server]
 	}
 	return nil
 }
 
-func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID string) (*rpcSession, <-chan struct{}, chan struct{}, devicewire.ErrorCode, error) {
+func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID, grantID string) (*rpcSession, <-chan struct{}, chan struct{}, devicewire.ErrorCode, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -643,14 +670,17 @@ func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID stri
 	if srv == nil || c.stopped[key] {
 		return nil, nil, nil, devicewire.ErrCapabilityOff, nil
 	}
+	session := c.sessions[key]
+	if key.server == devicewire.ServerFiles && (key.local || threadID == "" || grantID == "" || session != nil && (session.scope.ThreadID != threadID || session.scope.FolderGrantID != grantID)) {
+		return nil, nil, nil, devicewire.ErrCapabilityOff, nil
+	}
 	if !c.acquireLocked(key) {
 		return nil, nil, nil, devicewire.ErrDeviceBusy, nil
 	}
-	session := c.sessions[key]
 	if session == nil {
 		var err error
 		var ended chan struct{}
-		scope := RunScope{RunID: key.run, ThreadID: threadID}
+		scope := RunScope{RunID: key.run, ThreadID: threadID, FolderGrantID: grantID}
 		if key.local {
 			ctx = context.Background()
 			ended = make(chan struct{})
@@ -662,6 +692,10 @@ func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID stri
 		if err != nil {
 			c.leases.releaseTarget(key.server, key.run)
 			return nil, nil, nil, "", err
+		}
+		session.scope = scope
+		if key.server == devicewire.ServerFiles {
+			session.release = c.files.AcquireFileLease()
 		}
 		session.ended = ended
 		if c.sessions == nil {
@@ -684,7 +718,14 @@ func (d *deviceConnection) request(f devicewire.Frame) error {
 	if err != nil {
 		return err
 	}
-	session, previous, next, failure, err := d.core.requestSession(d.parent, sessionKey{run: f.RunID, server: f.Server}, f.ThreadID)
+	parent := d.parent
+	if f.Server == devicewire.ServerFiles {
+		if notification {
+			return nil
+		}
+		parent = d.ctx
+	}
+	session, previous, next, failure, err := d.core.requestSession(parent, sessionKey{run: f.RunID, server: f.Server}, f.ThreadID, f.FolderGrantID)
 	if err != nil {
 		return err
 	}

@@ -39,6 +39,42 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 }
 
+func TestFolderFrames(t *testing.T) {
+	for _, tc := range []struct {
+		frame Frame
+		want  string
+	}{
+		{Frame{Type: FrameRequest, ID: "r", Server: ServerFiles, RunID: "run", ThreadID: "t", FolderGrantID: "g", Payload: json.RawMessage(`{"method":"tools/call"}`)},
+			`{"type":"request","id":"r","server":"files","run_id":"run","thread_id":"t","folder_grant_id":"g","payload":{"method":"tools/call"}}`},
+		{Frame{Type: FrameStopJobs, FolderGrantID: "g", JobIDs: []string{"a", "b"}},
+			`{"type":"stop_jobs","folder_grant_id":"g","job_ids":["a","b"]}`},
+		{Frame{Type: FrameJobsStopped, FolderGrantID: "g", JobIDs: []string{"b"}},
+			`{"type":"jobs_stopped","folder_grant_id":"g","job_ids":["b"]}`},
+	} {
+		if err := tc.frame.Validate(); err != nil {
+			t.Fatalf("%s: %v", tc.frame.Type, err)
+		}
+		checkComputerJSON(t, tc.frame, tc.want)
+	}
+}
+
+func TestLegacyRequestWithoutFolderGrant(t *testing.T) {
+	const legacy = `{"type":"request","server":"browser","run_id":"run","payload":{}}`
+	var frame Frame
+	if err := json.Unmarshal([]byte(legacy), &frame); err != nil {
+		t.Fatal(err)
+	}
+	if err := frame.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	checkComputerJSON(t, frame, legacy)
+	frame.Server = ServerFiles
+	frame.ThreadID = "t"
+	if err := frame.Validate(); err == nil {
+		t.Fatal("accepted files request from a peer that omitted the grant")
+	}
+}
+
 func TestHelloClientField(t *testing.T) {
 	raw, err := json.Marshal(Hello{DeviceID: "d1", AppVersion: "1.20.0", Platform: "linux", Servers: []Server{}})
 	if err != nil {
@@ -73,6 +109,13 @@ func TestFrameValidateRefuses(t *testing.T) {
 		"request without server":  {Type: FrameRequest, RunID: "r", Payload: json.RawMessage(`{}`)},
 		"request without run":     {Type: FrameRequest, Server: ServerEcho, Payload: json.RawMessage(`{}`)},
 		"request without payload": {Type: FrameRequest, Server: ServerEcho, RunID: "r"},
+		"files without thread":    {Type: FrameRequest, Server: ServerFiles, RunID: "r", FolderGrantID: "g", Payload: json.RawMessage(`{}`)},
+		"browser with grant":      {Type: FrameRequest, Server: ServerBrowser, RunID: "r", FolderGrantID: "g", Payload: json.RawMessage(`{}`)},
+		"release with job ids":    {Type: FrameRelease, RunID: "r", JobIDs: []string{"j"}},
+		"stop without grant":      {Type: FrameStopJobs, JobIDs: []string{"j"}},
+		"stop without jobs":       {Type: FrameStopJobs, FolderGrantID: "g"},
+		"ack without grant":       {Type: FrameJobsStopped, JobIDs: []string{"j"}},
+		"ack with empty id":       {Type: FrameJobsStopped, FolderGrantID: "g", JobIDs: []string{"j", ""}},
 		"response without id":     {Type: FrameResponse, Payload: json.RawMessage(`{}`)},
 		"release without run":     {Type: FrameRelease},
 		"ping without id":         {Type: FramePing},
@@ -181,7 +224,7 @@ func TestAgentPathsAndKnownServers(t *testing.T) {
 	if got := AgentReleasePath("d1"); got != "/v1/agent/devices/d1/release" {
 		t.Fatalf("AgentReleasePath: %s", got)
 	}
-	for _, name := range []string{"browser", "android", "ios", "echo"} {
+	for _, name := range []string{"browser", "android", "ios", "echo", "files"} {
 		if !KnownServer(name) {
 			t.Fatalf("%s is not a known server", name)
 		}

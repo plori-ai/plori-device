@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"time"
 )
 
@@ -81,7 +82,7 @@ const (
 // KnownServer reports whether name is a server this contract defines.
 func KnownServer(name string) bool {
 	switch Server(name) {
-	case ServerBrowser, ServerAndroid, ServerIOS, ServerEcho:
+	case ServerBrowser, ServerAndroid, ServerIOS, ServerEcho, ServerFiles:
 		return true
 	}
 	return false
@@ -229,7 +230,9 @@ const (
 	// request frame with the same ID.
 	FrameResponse FrameType = "response"
 	// FrameRelease (control plane → device) ends RunID's leases.
-	FrameRelease FrameType = "release"
+	FrameRelease     FrameType = "release"
+	FrameStopJobs    FrameType = "stop_jobs"
+	FrameJobsStopped FrameType = "jobs_stopped"
 	// FramePing may be sent by either end; the other answers FramePong with the same ID.
 	FramePing FrameType = "ping"
 	FramePong FrameType = "pong"
@@ -249,7 +252,9 @@ type Frame struct {
 	// ThreadID is the conversation the run belongs to, on request frames. The control plane
 	// sets it from the run record; the device keeps a conversation's browser page across runs
 	// by it. Empty for a run without a thread and from a control plane older than this field.
-	ThreadID string `json:"thread_id,omitempty"`
+	ThreadID      string   `json:"thread_id,omitempty"`
+	FolderGrantID string   `json:"folder_grant_id,omitempty"`
+	JobIDs        []string `json:"job_ids,omitempty"`
 	// Payload is one JSON-RPC 2.0 message, on request and response frames.
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
@@ -282,6 +287,14 @@ const (
 
 // Validate checks the fields a frame of its type requires.
 func (f Frame) Validate() error {
+	jobControl := f.Type == FrameStopJobs || f.Type == FrameJobsStopped
+	if !jobControl && len(f.JobIDs) != 0 {
+		return errors.New("devicewire: job ids outside a job control frame")
+	}
+	filesRequest := f.Type == FrameRequest && f.Server == ServerFiles
+	if !jobControl && !filesRequest && f.FolderGrantID != "" {
+		return errors.New("devicewire: folder grant outside a files request")
+	}
 	switch f.Type {
 	case FrameHello:
 		if f.Hello == nil || f.Hello.DeviceID == "" {
@@ -290,6 +303,13 @@ func (f Frame) Validate() error {
 	case FrameRequest:
 		if f.Server == "" || f.RunID == "" || len(f.Payload) == 0 {
 			return errors.New("devicewire: request frame needs server, run id and payload")
+		}
+		if filesRequest && (f.ThreadID == "" || f.FolderGrantID == "") {
+			return errors.New("devicewire: files request needs thread and folder grant")
+		}
+	case FrameStopJobs, FrameJobsStopped:
+		if f.FolderGrantID == "" || len(f.JobIDs) == 0 || slices.Contains(f.JobIDs, "") {
+			return errors.New("devicewire: job control needs folder grant and job ids")
 		}
 	case FrameResponse:
 		if f.ID == "" || len(f.Payload) == 0 {

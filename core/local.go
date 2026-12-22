@@ -18,7 +18,7 @@ func (c *Core) Tools(ctx context.Context, server devicewire.Server) ([]*mcp.Tool
 	c.mu.Lock()
 	srv := c.enabledServer(server)
 	c.mu.Unlock()
-	if srv == nil {
+	if srv == nil || server == devicewire.ServerFiles {
 		return nil, deviceError(devicewire.ErrCapabilityOff)
 	}
 	a, b := mcp.NewInMemoryTransports()
@@ -50,7 +50,7 @@ func (c *Core) Call(ctx context.Context, run string, server devicewire.Server, t
 	}
 	payload := fmt.Appendf(nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":%s}`, params)
 	key := sessionKey{run: run, server: server, local: true}
-	session, previous, next, failure, err := c.requestSession(ctx, key, "")
+	session, previous, next, failure, err := c.requestSession(ctx, key, "", "")
 	if err != nil {
 		return nil, err
 	}
