@@ -31,9 +31,10 @@ var (
 // tab is one agent page. A page opened by a run with a thread belongs to the thread and stays
 // open across runs; a page opened by a run without a thread belongs to the run's MCP session.
 type tab struct {
-	guarded bool
-	id      target.ID
-	thread  string
+	guarded  bool
+	id       target.ID
+	thread   string
+	loopback *loopbackContext // nil for a page in the person's profile
 	// ctx is the device's CDP session on the page. It does not change; a page attached again
 	// after a lost CDP connection is a new tab value.
 	ctx    context.Context
@@ -101,9 +102,9 @@ func (t *tab) claim(ctx context.Context, session *mcp.ServerSession) {
 	t.used = true
 }
 
-// page returns the page for a tool call of session, opening it on the first call. The page
-// counts the call as active until done.
-func (s *Server) page(ctx context.Context, session *mcp.ServerSession) (*tab, error) {
+// page returns the page for a tool call of session, opening it on the first call. A port opens
+// it in a loopback context. The page counts the call as active until done.
+func (s *Server) page(ctx context.Context, session *mcp.ServerSession, port uint16) (*tab, error) {
 	scope, _ := core.RunScopeFrom(ctx)
 	s.pageMu.Lock()
 	defer s.pageMu.Unlock()
@@ -151,20 +152,9 @@ func (s *Server) page(ctx context.Context, session *mcp.ServerSession) (*tab, er
 		}
 	}
 	if t == nil {
-		yes := true
-		params := target.CreateTargetParams{URL: "about:blank", Background: &yes}
-		if s.opts.ProfileDir != "" {
-			params.NewWindow = &yes
-			params.WindowState = target.WindowStateMinimized
-		}
-		r, err := chromedp.CallBrowser(conn, target.CreateTarget, params)
-		if err != nil {
-			return nil, browserError("Could not open a Chrome tab")
-		}
-		t = s.newTab(r.TargetID, scope.ThreadID)
-		if err := s.attach(conn, t); err != nil {
-			_ = s.closeTargets(conn, t.id)
-			return nil, browserError("Could not attach to the Chrome tab")
+		var err error
+		if t, err = s.openTab(conn, scope.ThreadID, port); err != nil {
+			return nil, err
 		}
 	}
 	if old != nil {
@@ -176,6 +166,7 @@ func (s *Server) page(ctx context.Context, session *mcp.ServerSession) (*tab, er
 		s.mu.Unlock()
 		t.cancel()
 		_ = s.closeTargets(conn, t.id)
+		t.loopback.close(conn)
 		return nil, browserError("Chrome is not connected")
 	}
 	if t.thread == "" {
@@ -190,9 +181,42 @@ func (s *Server) page(ctx context.Context, session *mcp.ServerSession) (*tab, er
 	t.busy++
 	s.notifyLocked()
 	s.mu.Unlock()
+	if t.loopback != nil {
+		go func() { <-t.gone; t.loopback.close(conn) }()
+	}
 	s.watchDetach(t)
 	t.kickHistory()
 	go s.trackHistory(t)
+	return t, nil
+}
+
+func (s *Server) openTab(conn context.Context, thread string, port uint16) (*tab, error) {
+	yes := true
+	params := target.CreateTargetParams{URL: "about:blank", Background: &yes}
+	if s.opts.ProfileDir != "" {
+		params.NewWindow = &yes
+		params.WindowState = target.WindowStateMinimized
+	}
+	var loopback *loopbackContext
+	if port != 0 {
+		var err error
+		if loopback, err = s.newLoopbackContext(conn, port); err != nil {
+			return nil, browserError("Could not open a separate Chrome session for this local page")
+		}
+		params.BrowserContextID = loopback.id
+	}
+	r, err := chromedp.CallBrowser(conn, target.CreateTarget, params)
+	if err != nil {
+		loopback.close(conn)
+		return nil, browserError("Could not open a Chrome tab")
+	}
+	t := s.newTab(r.TargetID, thread)
+	t.loopback = loopback
+	if err := s.attach(conn, t); err != nil {
+		_ = s.closeTargets(conn, t.id)
+		loopback.close(conn)
+		return nil, browserError("Could not attach to the Chrome tab")
+	}
 	return t, nil
 }
 

@@ -78,11 +78,11 @@ func TestComputerJobWireFormat(t *testing.T) {
 func TestComputerToolNames(t *testing.T) {
 	got := []string{
 		ToolComputerList, ToolComputerRead, ToolComputerWrite, ToolComputerEdit, ToolComputerSearch,
-		ToolComputerRun, ToolComputerJobStatus, ToolComputerJobList, ToolComputerJobKill,
+		ToolComputerRun, ToolComputerJobStatus, ToolComputerJobList, ToolComputerJobKill, ToolComputerViewImage,
 	}
 	want := []string{
 		"computer_list", "computer_read", "computer_write", "computer_edit", "computer_search",
-		"computer_run", "computer_job_status", "computer_job_list", "computer_job_kill",
+		"computer_run", "computer_job_status", "computer_job_list", "computer_job_kill", "computer_view_image",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("computer tools = %v, want %v", got, want)

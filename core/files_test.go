@@ -36,6 +36,9 @@ func (h *fileFixture) Start(_ context.Context, a devicewire.ComputerStartArgs) (
 	h.starts.Add(1)
 	return devicewire.ComputerJob{ComputerJobSummary: devicewire.ComputerJobSummary{ID: a.StartID}}, nil
 }
+func (h *fileFixture) ViewImage(context.Context, devicewire.ComputerViewImageArgs) (devicewire.ComputerViewImageResult, *devicewire.ComputerError) {
+	return devicewire.ComputerViewImageResult{Width: 3840, Height: 2160, Data: make([]byte, devicewire.ComputerMaxImageBytes), MIMEType: "image/jpeg"}, nil
+}
 func (h *fileFixture) StopJobs(grant string, ids []string) []string {
 	if grant == "grant" && slices.Equal(ids, []string{"a", "b"}) {
 		return ids[:1]
@@ -138,5 +141,23 @@ func TestFilesRevoked(t *testing.T) {
 	case <-host.revoked:
 	case <-time.After(time.Second):
 		t.Fatal("files survived credential rejection")
+	}
+}
+
+func TestFilesImageFitsFrame(t *testing.T) {
+	f, _ := filesFixture(t)
+	f.conn.SetReadLimit(devicewire.MaxPayloadBytes + 65536)
+	frame := fileFrame("")
+	frame.Payload = json.RawMessage(desktopCall(devicewire.ToolComputerViewImage, `{"path":"render.png"}`))
+	f.send(t, frame)
+	got := f.recv(t)
+	var response struct{ Result mcp.CallToolResult }
+	if err := json.Unmarshal(got.Payload, &response); err != nil || response.Result.IsError || len(response.Result.Content) != 2 {
+		t.Fatalf("%d byte reply: %v", len(got.Payload), err)
+	}
+	var facts devicewire.ComputerViewImageResult
+	image, ok := response.Result.Content[1].(*mcp.ImageContent)
+	if json.Unmarshal([]byte(response.Result.Content[0].(*mcp.TextContent).Text), &facts) != nil || facts.Width != 3840 || facts.Height != 2160 || !ok || image.MIMEType != "image/jpeg" || len(image.Data) != devicewire.ComputerMaxImageBytes {
+		t.Fatalf("facts %+v, image %t", facts, ok)
 	}
 }

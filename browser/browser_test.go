@@ -191,12 +191,15 @@ func TestDeviceBrowserRefusesPageScripts(t *testing.T) {
 	}{
 		{"browser_describe", map[string]any{"expression": "1+2"}},
 		{"browser_settle", map[string]any{"selector": "body"}},
-		{"browser_press_key", map[string]any{"key": "Tab", "selector": `[data-plori-el="0"]`}},
+		{"browser_press_key", map[string]any{"selector": "body", "key": "Enter"}},
 	} {
 		text, failed := call(t, c, tc.name, tc.args)
 		if !failed || !strings.Contains(text, "validating") {
 			t.Errorf("%s accepted invalid arguments: %q", tc.name, text)
 		}
+	}
+	if text, failed := call(t, c, "browser_press_key", map[string]any{"key": "Tab", "selector": `[data-plori-el="0"]`}); !failed || !strings.Contains(text, "press only Enter") {
+		t.Errorf("browser_press_key accepted Tab: %q", text)
 	}
 }
 
@@ -208,7 +211,7 @@ func TestDeviceBrowserReadPageContract(t *testing.T) {
 			text, failed := call(t, c, tool, map[string]any{
 				"url": "http://127.0.0.1/", "format": format, "wait_for": "main", "timeout_seconds": 120,
 			})
-			if !failed || text != "Error: Private or local addresses are not allowed" {
+			if !failed || text != "Error: Private or local addresses are not allowed. Ask the person to open the address in their own browser" {
 				t.Fatalf("private destination: %q (isError=%t)", text, failed)
 			}
 		})
@@ -507,7 +510,7 @@ func TestFormAndPrivateAddresses(t *testing.T) {
 		want string
 		urls []string
 	}{
-		{"Error: Private or local addresses are not allowed", []string{"http://127.0.0.1:9/", "http://127.1/", "http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/", "http://localhost/", "http://foo.localhost/", "http://10.1.2.3/", "http://169.254.1.1/", "http://100.64.0.1/", "http://[::ffff:100.64.0.1]/", "http://0.0.0.0/", "http://[::1]/", "http://[fc00::1]/"}},
+		{"Error: Private or local addresses are not allowed. Ask the person to open the address in their own browser", []string{"http://127.0.0.1:9/", "http://127.1/", "http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/", "http://localhost/", "http://foo.localhost/", "http://10.1.2.3/", "http://169.254.1.1/", "http://100.64.0.1/", "http://[::ffff:100.64.0.1]/", "http://0.0.0.0/", "http://[::1]/", "http://[fc00::1]/"}},
 		{"Error: URL must use http or https and have a host", []string{"file:///etc/passwd", "chrome://settings", "javascript:1", "data:text/html,x"}},
 	} {
 		for _, raw := range group.urls {

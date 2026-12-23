@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -59,9 +60,27 @@ func TestDesktopRunScope(t *testing.T) {
 		t.Fatalf("scope %+v", first)
 	}
 	f.send(t, devicewire.Frame{Type: devicewire.FrameRelease, RunID: "r1"})
-	if old := call("r2", ""); old.ThreadID != "" || old.Ended != first.Ended {
+	old := call("r2", "")
+	if old.ThreadID != "" || old.Ended != first.Ended {
 		t.Fatalf("run without a thread: %+v", old)
 	}
+	if first.Local || old.Local {
+		t.Fatal("a relay run reached the server as local")
+	}
+	f.send(t, devicewire.Frame{Type: devicewire.FrameRelease, RunID: "r2"})
+	for {
+		_, err := f.core.Call(f.ctx, "local-r", devicewire.ServerBrowser, "scope", nil)
+		if errors.Is(err, devicewire.ErrDeviceBusy) {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if err != nil || !(<-scopes).Local {
+			t.Fatalf("local call: %v", err)
+		}
+		break
+	}
+	f.core.ReleaseRun("local-r")
+	f.core.EndRun("local-r")
 
 	// Stop ends agent work on the server, also for a run that no longer has a session.
 	f.core.StopServer(devicewire.ServerBrowser)

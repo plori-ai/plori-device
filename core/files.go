@@ -29,6 +29,7 @@ type Folder interface {
 	Status(context.Context, devicewire.ComputerJobStatusArgs) (devicewire.ComputerJobStatusResult, *devicewire.ComputerError)
 	ListJobs(context.Context, devicewire.ComputerJobListArgs) (devicewire.ComputerJobListResult, *devicewire.ComputerError)
 	KillJob(context.Context, devicewire.ComputerJobKillArgs) (devicewire.ComputerJobKillResult, *devicewire.ComputerError)
+	ViewImage(context.Context, devicewire.ComputerViewImageArgs) (devicewire.ComputerViewImageResult, *devicewire.ComputerError)
 }
 
 func (c *Core) RegisterFiles(host FileHost) {
@@ -87,6 +88,7 @@ func filesServer(host FileHost) *mcp.Server {
 	fileTool(s, host, devicewire.ToolComputerJobStatus, Folder.Status)
 	fileTool(s, host, devicewire.ToolComputerJobList, Folder.ListJobs)
 	fileTool(s, host, devicewire.ToolComputerJobKill, Folder.KillJob)
+	fileTool(s, host, devicewire.ToolComputerViewImage, Folder.ViewImage)
 	return s
 }
 
@@ -172,5 +174,9 @@ func fileResult(value any, problem *devicewire.ComputerError) (*mcp.CallToolResu
 	if err != nil {
 		return nil, err
 	}
-	return &mcp.CallToolResult{IsError: problem != nil, Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil
+	content := []mcp.Content{&mcp.TextContent{Text: string(data)}}
+	if image, ok := value.(devicewire.ComputerViewImageResult); ok {
+		content = append(content, &mcp.ImageContent{Data: image.Data, MIMEType: image.MIMEType})
+	}
+	return &mcp.CallToolResult{IsError: problem != nil, Content: content}, nil
 }

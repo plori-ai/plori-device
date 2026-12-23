@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
@@ -22,12 +23,15 @@ import (
 	"github.com/plori-ai/plori-device/devicewire"
 )
 
+const maxKeyHold = 5 * time.Second
+
 type arguments struct {
 	Selector          string         `json:"selector"`
 	Files             []uploadSource `json:"files"`
 	IncludeFileInputs bool           `json:"include_file_inputs"`
 	Value             string         `json:"value"`
 	Key               string         `json:"key"`
+	HoldMS            int            `json:"hold_ms"`
 	URL               string         `json:"url"`
 	Format            string         `json:"format"`
 	WaitFor           string         `json:"wait_for"`
@@ -56,7 +60,9 @@ func (s *Server) addTools() {
 		{devicewire.ToolBrowserSelectOption, []string{devicewire.ArgSelector, devicewire.ArgValue}},
 		{devicewire.ToolBrowserPressKey, []string{devicewire.ArgSelector, devicewire.ArgKey}},
 		{devicewire.ToolBrowserNetworkRequests, nil}, {devicewire.ToolBrowserConsoleMessages, nil}, {devicewire.ToolBrowserClose, nil},
+		{devicewire.ToolBrowserScreenshot, nil},
 	}
+	var enterTool *mcp.Tool
 	for _, d := range defs {
 		props := map[string]any{}
 		args := d.required
@@ -102,9 +108,60 @@ func (s *Server) addTools() {
 		if len(d.required) > 0 {
 			schema["required"] = d.required
 		}
-		mcp.AddTool(s.mcp, &mcp.Tool{Name: d.name, InputSchema: schema}, func(ctx context.Context, req *mcp.CallToolRequest, args arguments) (*mcp.CallToolResult, any, error) {
+		tool := &mcp.Tool{Name: d.name, InputSchema: schema}
+		if d.name == devicewire.ToolBrowserPressKey {
+			enterTool = tool
+			tool = &mcp.Tool{Name: d.name, InputSchema: map[string]any{
+				"type": "object", "additionalProperties": false, "required": []string{devicewire.ArgKey},
+				"properties": map[string]any{
+					devicewire.ArgSelector: props[devicewire.ArgSelector],
+					devicewire.ArgKey:      map[string]string{"type": "string"},
+					devicewire.ArgHoldMS:   map[string]any{"type": "integer", "minimum": 0, "maximum": maxKeyHold.Milliseconds()},
+				},
+			}}
+		}
+		mcp.AddTool(s.mcp, tool, func(ctx context.Context, req *mcp.CallToolRequest, args arguments) (*mcp.CallToolResult, any, error) {
 			return s.handleTool(ctx, req.Session, d.name, args), nil, nil
 		})
+	}
+	s.mcp.AddReceivingMiddleware(callerTools(enterTool))
+}
+
+var localDescriptions = map[string]string{
+	devicewire.ToolBrowserNavigate: "Open a web page. http://localhost:PORT opens a page served on this computer in a separate session without the person's sign-ins. " +
+		"Changing between a localhost port and other sites closes the current page.",
+	devicewire.ToolBrowserScreenshot:      "Return an image of the visible part of the current page. Use it only to judge appearance or to see canvas and WebGL content; browser_describe already returns the page's text and values.",
+	devicewire.ToolBrowserConsoleMessages: "List recent console messages. On a localhost page they include the text and uncaught errors; on other pages only the message type.",
+	devicewire.ToolBrowserPressKey: "Press a key. On a localhost page, key is any KeyboardEvent.key value such as ArrowUp, Escape, a or Space, hold_ms keeps it down, and selector is optional. " +
+		"On other pages, key must be Enter and selector is required.",
+}
+
+func callerTools(enterTool *mcp.Tool) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			list, ok := res.(*mcp.ListToolsResult)
+			if err != nil || !ok {
+				return res, err
+			}
+			scope, _ := core.RunScopeFrom(ctx)
+			var tools []*mcp.Tool
+			for _, tool := range list.Tools {
+				switch {
+				case scope.Local:
+					described := *tool
+					described.Description = localDescriptions[tool.Name]
+					tool = &described
+				case tool.Name == devicewire.ToolBrowserScreenshot:
+					continue
+				case tool.Name == devicewire.ToolBrowserPressKey:
+					tool = enterTool
+				}
+				tools = append(tools, tool)
+			}
+			list.Tools, list.CacheScope = tools, "private"
+			return list, nil
+		}
 	}
 }
 
@@ -112,10 +169,24 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 	if s.opts.ProfileDir != "" && name == devicewire.ToolBrowserClose {
 		return s.closeTool(ctx, session)
 	}
-	if name == devicewire.ToolBrowserNavigate || name == devicewire.ToolBrowserReadPage {
-		if err := s.checkURL(a.URL); err != nil {
-			return result("Error: "+displayError(err), true)
+	scope, _ := core.RunScopeFrom(ctx)
+	if name == devicewire.ToolBrowserScreenshot && !scope.Local {
+		return result("Error: Unknown tool", true)
+	}
+	opens := name == devicewire.ToolBrowserNavigate || name == devicewire.ToolBrowserReadPage
+	var port uint16
+	if opens {
+		if scope.Local && !s.allowLocal {
+			port = loopbackPort(a.URL)
 		}
+		if port == 0 {
+			if err := s.checkURL(a.URL); err != nil {
+				return result("Error: "+displayError(err), true)
+			}
+		}
+	}
+	if name == devicewire.ToolBrowserPressKey && s.sessionPort(session) == 0 && (a.Key != "Enter" || a.Selector == "" || a.HoldMS != 0) {
+		return result("Error: On this page, press only Enter, with the selector of an element from browser_describe", true)
 	}
 	if err := s.connected(ctx); err != nil {
 		return result("Error: "+displayError(err), true)
@@ -123,7 +194,10 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 	if name == devicewire.ToolBrowserClose {
 		return s.closeTool(ctx, session)
 	}
-	t, err := s.page(ctx, session)
+	if opens {
+		s.leaveContext(session, port)
+	}
+	t, err := s.page(ctx, session, port)
 	if err != nil {
 		return result("Error: "+displayError(err), true)
 	}
@@ -136,9 +210,13 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 	defer stop()
 	defer cancel()
 	var text string
-	if name == devicewire.ToolBrowserUpload {
+	var image *mcp.ImageContent
+	switch name {
+	case devicewire.ToolBrowserUpload:
 		text, err = t.upload(callCtx, s.opts, a)
-	} else {
+	case devicewire.ToolBrowserScreenshot:
+		image, err = t.screenshot(callCtx)
+	default:
 		text, err = t.call(callCtx, name, a)
 	}
 	if err != nil {
@@ -152,6 +230,9 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 			return result("Error: Chrome closed and the tab was lost; try again to open a new tab", true)
 		}
 		return result("Error: Chrome connection was lost; turn remote debugging on and allow the connection", true)
+	}
+	if image != nil {
+		return &mcp.CallToolResult{Content: []mcp.Content{image}}
 	}
 	return result(text, false)
 }
@@ -252,6 +333,9 @@ func (t *tab) event(e any) {
 	t.eventsMu.Lock()
 	defer t.eventsMu.Unlock()
 	t.navigationEvent(e)
+	if t.loopback != nil {
+		t.consoleEvent(e)
+	}
 	switch x := e.(type) {
 	case *network.EventRequestWillBeSent:
 		if x.Type == network.ResourceTypeDocument && x.FrameID == t.mainFrame {
@@ -303,6 +387,9 @@ func (t *tab) event(e any) {
 			r.finished = true
 		}
 	case *runtime.EventConsoleAPICalled:
+		if t.loopback != nil {
+			return
+		}
 		if len(t.console) == 5 {
 			t.console = t.console[1:]
 		}
@@ -358,6 +445,9 @@ func (t *tab) navigateURL(ctx context.Context, rawURL string) error {
 	if err := chromedp.Do(ctx, chromedp.Navigate(rawURL)); err != nil {
 		var failure *chromedp.LoadError
 		if t.guarded && errors.As(err, &failure) && (failure.ErrorText == "net::ERR_SOCKS_CONNECTION_FAILED" || failure.ErrorText == "net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE") {
+			if t.loopback != nil {
+				return browserError(fmt.Sprintf("Could not connect. Check that the server on port %d is running, then try again. This page cannot open other local ports or private addresses", t.loopback.port))
+			}
 			return browserError("Navigation failed: the browser proxy refused the connection")
 		}
 		return browserError("Navigation failed")
@@ -511,12 +601,43 @@ func (t *tab) action(ctx context.Context, name string, a arguments) (string, err
 		return fmt.Sprintf("Selected '%s' in '%s'", a.Value, a.Selector), nil
 	case devicewire.ToolBrowserPressKey:
 		waitForFrames(ctx)
+		if t.loopback != nil {
+			if err := t.pressKey(ctx, a); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Pressed key '%s'", a.Key), nil
+		}
 		if err := chromedp.Do(ctx, chromedp.Focus(a.Selector), chromedp.KeyEvent(kb.Enter)); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("Pressed key '%s'", a.Key), nil
 	}
 	return "", browserError("Unknown tool")
+}
+
+func (t *tab) pressKey(ctx context.Context, a arguments) error {
+	key := a.Key
+	if key == "Space" {
+		key = " "
+	}
+	if keysByName[key] == nil {
+		return browserError(fmt.Sprintf("Unknown key %q. Use a KeyboardEvent.key value such as ArrowUp, Escape or a", a.Key))
+	}
+	if a.Selector != "" {
+		if err := chromedp.Do(ctx, chromedp.Focus(a.Selector)); err != nil {
+			return err
+		}
+	}
+	if _, err := chromedp.Call(ctx, input.DispatchKeyEvent, keyEvent(ViewInput{Kind: InputKeyDown, Key: key})); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Duration(a.HoldMS) * time.Millisecond):
+		waitForFrames(ctx)
+	}
+	_, err := chromedp.Call(t.ctx, input.DispatchKeyEvent, keyEvent(ViewInput{Kind: InputKeyUp, Key: key}))
+	return err
 }
 
 // waitForFrames waits up to two seconds for the page to render two animation

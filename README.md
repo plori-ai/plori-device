@@ -31,6 +31,8 @@ The macOS app asks for permission when you enable browser access. The agent can 
 
 The browser tool opens HTTP and HTTPS addresses. Plori's browser profile sends its web traffic through a local SOCKS5 proxy. The proxy checks each address before it connects. It blocks loopback, private, link-local, shared carrier-grade NAT, reserved, and unspecified addresses. It also checks addresses after redirects and in page scripts. Networks that require an upstream proxy cannot use this browser.
 
+An agent that runs on your computer can open a page that it serves at `http://localhost:PORT`, `http://127.0.0.1:PORT` or `http://[::1]:PORT`. That page opens in a separate browser context without the cookies, storage or sign-ins of Plori's browser profile. The context has its own proxy, which permits public addresses and that one port. It blocks other local ports and private addresses. Requests that arrive through the Plori connection cannot open local pages.
+
 `Options.AllowLocal` turns off the proxy and the address checks. Set it to attach to a Chrome browser that Plori did not start.
 
 ## File uploads

@@ -22,7 +22,7 @@ func (c *Core) Tools(ctx context.Context, server devicewire.Server) ([]*mcp.Tool
 		return nil, deviceError(devicewire.ErrCapabilityOff)
 	}
 	a, b := mcp.NewInMemoryTransports()
-	ss, err := srv.Connect(ctx, b, nil)
+	ss, err := srv.Connect(WithRunScope(ctx, RunScope{Local: true}), b, nil)
 	if err != nil {
 		return nil, err
 	}

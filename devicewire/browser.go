@@ -21,6 +21,7 @@ const (
 	ToolBrowserPressKey        = "browser_press_key"
 	ToolBrowserNetworkRequests = "browser_network_requests"
 	ToolBrowserConsoleMessages = "browser_console_messages"
+	ToolBrowserScreenshot      = "browser_screenshot"
 	ToolBrowserClose           = "browser_close"
 )
 
@@ -43,6 +44,7 @@ const (
 	ArgIncludeFileInputs = "include_file_inputs"
 	ArgValue             = "value"
 	ArgKey               = "key"
+	ArgHoldMS            = "hold_ms"
 	ArgURL               = "url"
 	ArgFormat            = "format"
 	ArgWaitFor           = "wait_for"

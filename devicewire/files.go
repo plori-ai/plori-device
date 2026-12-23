@@ -24,6 +24,7 @@ const (
 	ToolComputerJobStatus = "computer_job_status"
 	ToolComputerJobList   = "computer_job_list"
 	ToolComputerJobKill   = "computer_job_kill"
+	ToolComputerViewImage = "computer_view_image"
 )
 
 const (
@@ -38,6 +39,14 @@ const (
 	ComputerMaxScanBytes     = 16 << 20
 	ComputerScanTimeout      = 5 * time.Second
 	ComputerExpectedAbsent   = "absent"
+)
+
+const (
+	ComputerMaxImageFileBytes = 64 << 20
+	ComputerMaxImagePixels    = 50_000_000
+	ComputerMaxImageEdge      = 2000
+	// Base64 text and the JSON-RPC envelope share MaxPayloadBytes.
+	ComputerMaxImageBytes = (MaxPayloadBytes - 4<<10) / 4 * 3
 )
 
 const (
@@ -194,6 +203,21 @@ type ComputerJobKillArgs struct {
 
 type ComputerJobKillResult = ComputerJobSummary
 
+type ComputerViewImageArgs struct {
+	Path string `json:"path"`
+}
+
+type ComputerViewImageResult struct {
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	ShownWidth  int    `json:"shown_width"`
+	ShownHeight int    `json:"shown_height"`
+	Data        []byte `json:"-"`
+	MIMEType    string `json:"-"`
+}
+
 type ComputerErrorCode string
 
 const (
@@ -203,6 +227,7 @@ const (
 	ComputerNotFound        ComputerErrorCode = "not_found"
 	ComputerBinary          ComputerErrorCode = "binary"
 	ComputerTooLarge        ComputerErrorCode = "too_large"
+	ComputerInvalidImage    ComputerErrorCode = "invalid_image"
 	ComputerChanged         ComputerErrorCode = "changed"
 	ComputerMatchCount      ComputerErrorCode = "match_count"
 	ComputerDenied          ComputerErrorCode = "denied"

@@ -56,6 +56,8 @@ type RunScope struct {
 	// for a run without a thread and from a control plane that does not send it.
 	ThreadID      string
 	FolderGrantID string
+	// Local is true for a call from an agent on this computer, and false for a call from the relay.
+	Local bool
 	// Ended is closed when the device ends agent work on the server: Stop, the server
 	// switched off, sign-out, revocation or the end of Run (relay only). State a server keeps across runs,
 	// such as a conversation's browser page, ends with it.
@@ -680,7 +682,7 @@ func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID, gra
 	if session == nil {
 		var err error
 		var ended chan struct{}
-		scope := RunScope{RunID: key.run, ThreadID: threadID, FolderGrantID: grantID}
+		scope := RunScope{RunID: key.run, ThreadID: threadID, FolderGrantID: grantID, Local: key.local}
 		if key.local {
 			ctx = context.Background()
 			ended = make(chan struct{})
