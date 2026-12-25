@@ -211,11 +211,14 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 	defer cancel()
 	var text string
 	var image *mcp.ImageContent
+	var local bool
 	switch name {
 	case devicewire.ToolBrowserUpload:
 		text, err = t.upload(callCtx, s.opts, a)
 	case devicewire.ToolBrowserScreenshot:
+		local = t.showsLocalPage(callCtx)
 		image, err = t.screenshot(callCtx)
+		local = local && err == nil && t.showsLocalPage(callCtx)
 	default:
 		text, err = t.call(callCtx, name, a)
 	}
@@ -232,7 +235,11 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 		return result("Error: Chrome connection was lost; turn remote debugging on and allow the connection", true)
 	}
 	if image != nil {
-		return &mcp.CallToolResult{Content: []mcp.Content{image}}
+		res := &mcp.CallToolResult{Content: []mcp.Content{image}}
+		if local {
+			res.Meta = mcp.Meta{devicewire.MetaLocalPage: true}
+		}
+		return res
 	}
 	return result(text, false)
 }

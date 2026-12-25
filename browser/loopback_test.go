@@ -87,6 +87,9 @@ func TestLocalAgentSeesItsWebGLPage(t *testing.T) {
 	if err != nil || res.IsError || len(res.Content) != 1 {
 		t.Fatalf("screenshot: %+v, %v", res, err)
 	}
+	if res.Meta[devicewire.MetaLocalPage] != true {
+		t.Errorf("a localhost page has no local mark: %v", res.Meta)
+	}
 	shot, ok := res.Content[0].(*mcp.ImageContent)
 	if !ok || shot.MIMEType != "image/jpeg" {
 		t.Fatalf("screenshot content: %#v", res.Content[0])
@@ -128,6 +131,8 @@ func TestLoopbackContextIsolation(t *testing.T) {
 		switch r.URL.Path {
 		case "/redirect":
 			http.Redirect(w, r, other.URL, http.StatusFound)
+		case "/leave":
+			http.Redirect(w, r, r.URL.Query().Get("to"), http.StatusFound)
 		case "/redirect-lan":
 			http.Redirect(w, r, lan, http.StatusFound)
 		case "/fetch":
@@ -193,7 +198,14 @@ func TestLoopbackContextIsolation(t *testing.T) {
 		t.Errorf("LAN address: %q, error=%t", text, bad)
 	}
 
-	good(t, c, "browser_navigate", map[string]any{"url": publicURL})
+	// The first page left localhost inside the separate context, the second is in the profile.
+	for _, url := range []string{base + "/leave?to=" + publicURL, publicURL} {
+		good(t, c, "browser_navigate", map[string]any{"url": url})
+		shot, err := c.CallTool(t.Context(), &mcp.CallToolParams{Name: "browser_screenshot"})
+		if err != nil || shot.IsError || shot.Meta[devicewire.MetaLocalPage] != nil {
+			t.Errorf("screenshot of a public page after %s: %+v, %v", url, shot, err)
+		}
+	}
 	if text := describe(t, c).Text; text != "cookies: signin=person" {
 		t.Fatalf("public page in the profile = %q", text)
 	}

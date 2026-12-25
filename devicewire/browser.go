@@ -5,6 +5,10 @@ import (
 	"fmt"
 )
 
+// MetaLocalPage marks a browser_screenshot result that shows a page served on this computer,
+// opened without the person's sign-ins.
+const MetaLocalPage = "plori-device/local-page"
+
 const (
 	ToolBrowserNavigate        = "browser_navigate"
 	ToolBrowserReadPage        = "browser_read_page"
@@ -226,9 +230,10 @@ const browserDescribeResult = `;
     }
     out.elements.push({ i: i, role: roleFor(el), label: labelFor(el), value: value, state: stateFor(el), region: regionFor(el) });
   });
-  // Collapse before the transfer cap so leading whitespace cannot move a cut
-  // at 64 KiB into the 2 KiB prefix kept by Go. Go redacts before its own bounds.
-  out.text = clean(pageParts.join(' ')).slice(0, 65536);
+  // Each part is already collapsed, so leading whitespace cannot move a cut at 64 KiB
+  // into the 2 KiB prefix kept by Go. Go redacts before its own bounds. One part per
+  // line lets Go report which text an action added.
+  out.text = pageParts.join('\n').slice(0, 65536);
   return JSON.stringify(out);
 })()`
 

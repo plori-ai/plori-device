@@ -8,8 +8,9 @@ Plori Device is the Go module for the part of Plori Desktop that runs on your co
 | `browser` | Runs Chrome in a separate Plori profile and controls it through the Chrome DevTools Protocol (CDP). |
 | `cookieimport` | Copies sign-in cookies for selected sites from a Chrome profile into Plori's browser profile. |
 | `devicewire` | Defines the messages and types used by the device connection. |
+| `machinewire` | Defines the messages that connect your own computers to each other. |
 
-Plori Desktop runs as a macOS app. The headless `plori desktop` command uses `core` and `browser` on macOS and Linux.
+Plori Desktop runs on macOS, Windows and Linux. The headless `plori desktop` command uses `core` and `browser` on macOS and Linux.
 
 ## Build and test
 

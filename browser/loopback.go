@@ -11,6 +11,7 @@ import (
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/log"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
@@ -69,6 +70,18 @@ func loopbackPort(raw string) uint16 {
 	}
 	port, _ := strconv.ParseUint(u.Port(), 10, 16)
 	return uint16(port)
+}
+
+// showsLocalPage is false after a localhost page opened a public site in the same context.
+func (t *tab) showsLocalPage(ctx context.Context) bool {
+	if t.loopback == nil {
+		return false
+	}
+	h, err := chromedp.Call(ctx, page.GetNavigationHistory, cdp.Empty{})
+	if err != nil || h.CurrentIndex < 0 || h.CurrentIndex >= int64(len(h.Entries)) {
+		return false
+	}
+	return loopbackPort(h.Entries[h.CurrentIndex].URL) == t.loopback.port
 }
 
 func (s *Server) sessionPort(session *mcp.ServerSession) uint16 {
