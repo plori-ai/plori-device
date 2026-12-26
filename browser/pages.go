@@ -31,6 +31,9 @@ var (
 // tab is one agent page. A page opened by a run with a thread belongs to the thread and stays
 // open across runs; a page opened by a run without a thread belongs to the run's MCP session.
 type tab struct {
+	// views counts the watchers that lay the page out in their size.
+	viewMu   sync.Mutex
+	views    int
 	guarded  bool
 	id       target.ID
 	thread   string

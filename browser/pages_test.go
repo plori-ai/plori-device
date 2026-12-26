@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -340,7 +341,7 @@ func TestViewAPI(t *testing.T) {
 		watch := func(ctx context.Context, w, h int, g *got) chan error {
 			done := make(chan error, 1)
 			go func() {
-				done <- s.Watch(ctx, id, w, h, func(f ViewFrame) { g.mu.Lock(); g.frames = append(g.frames, f); g.mu.Unlock() })
+				done <- s.Watch(ctx, id, viewSize(w, h, 1), func(f ViewFrame) { g.mu.Lock(); g.frames = append(g.frames, f); g.mu.Unlock() })
 			}()
 			return done
 		}
@@ -356,9 +357,6 @@ func TestViewAPI(t *testing.T) {
 		f := small.frames[0]
 		if f.Width > 320 || f.Height > 240 || f.ViewportWidth <= 0 || f.ViewportHeight <= 0 || len(f.JPEG) == 0 {
 			t.Fatalf("small frame %dx%d viewport %vx%v", f.Width, f.Height, f.ViewportWidth, f.ViewportHeight)
-		}
-		if l := large.frames[0]; l.Width <= f.Width {
-			t.Fatalf("large frame %dx%d not larger than %dx%d", l.Width, l.Height, f.Width, f.Height)
 		}
 		t.Logf("frames: small %dx%d, large %dx%d, viewport %vx%v", f.Width, f.Height, large.frames[0].Width, large.frames[0].Height, f.ViewportWidth, f.ViewportHeight)
 		scancel()
@@ -599,6 +597,12 @@ func settleScroll(t *testing.T, s *Server, id string) {
 	})
 }
 
+func viewSize(w, h int, scale float64) chan ViewSize {
+	sizes := make(chan ViewSize, 1)
+	sizes <- ViewSize{w, h, scale}
+	return sizes
+}
+
 func TestScaledViewEditing(t *testing.T) {
 	s := managedServer(t, filepath.Join(t.TempDir(), "profile"))
 	s.testChromeArgs = append(s.testChromeArgs, "--force-device-scale-factor=1.5")
@@ -608,12 +612,52 @@ func TestScaledViewEditing(t *testing.T) {
 	id := onlyPage(t, s, "T").TargetID
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	dimensions := evalOn[[]float64](t, s, id, `[innerWidth,innerHeight,devicePixelRatio]`)
-	var frame ViewFrame
-	err := s.Watch(ctx, id, 320, 240, func(f ViewFrame) { frame = f; cancel() })
-	if !errors.Is(err, context.Canceled) || dimensions[2] != 1.5 || math.Abs(frame.ViewportWidth-dimensions[0]) > 1 || math.Abs(frame.ViewportHeight-dimensions[1]) > 1 {
-		t.Fatalf("frame %vx%v, viewport %v, err %v", frame.ViewportWidth, frame.ViewportHeight, dimensions, err)
+	layout := func() []float64 { return evalOn[[]float64](t, s, id, `[innerWidth,innerHeight,devicePixelRatio]`) }
+	window := layout()
+	sizes := viewSize(400, 500, 1.5)
+	frames := make(chan ViewFrame, 100)
+	ended := make(chan error, 1)
+	go func() { ended <- s.Watch(ctx, id, sizes, func(f ViewFrame) { frames <- f }) }()
+	shows := func(want ViewSize) {
+		t.Helper()
+		w, h := float64(want.Width), float64(want.Height)
+		for {
+			select {
+			case f := <-frames:
+				// A frame sent while the page changes size can still show the old one.
+				if f.ViewportWidth != w || f.ViewportHeight != h || float64(f.Width) != w*want.Scale || float64(f.Height) != h*want.Scale {
+					continue
+				}
+				if got := layout(); !slices.Equal(got, []float64{w, h, want.Scale}) {
+					t.Fatalf("page %v, want %+v", got, want)
+				}
+				return
+			case <-time.After(10 * time.Second):
+				t.Fatalf("no frame of %+v; page %v", want, layout())
+			}
+		}
 	}
+	shows(ViewSize{400, 500, 1.5})
+	sizes <- ViewSize{620, 480, 1.5}
+	shows(ViewSize{620, 480, 1.5})
+	// A panel that reconnects can start its new watcher before the old one has ended.
+	next, stopNext := context.WithCancel(t.Context())
+	defer stopNext()
+	nextEnded := make(chan error, 1)
+	go func() {
+		nextEnded <- s.Watch(next, id, viewSize(500, 450, 1.5), func(ViewFrame) {})
+	}()
+	waitFor(t, func() bool { return slices.Equal(layout(), []float64{500, 450, 1.5}) })
+	cancel()
+	<-ended
+	if got := layout(); !slices.Equal(got, []float64{500, 450, 1.5}) {
+		t.Fatalf("page after the old watcher ended: %v", got)
+	}
+	stopNext()
+	if err := <-nextEnded; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return slices.Equal(layout(), window) })
 	evalOn[bool](t, s, id, `(()=>{const i=document.querySelector("input");i.value="abc";i.focus();return true})()`)
 	for _, in := range []ViewInput{{Kind: InputKeyDown, Key: "a", Modifiers: editModifier}, {Kind: InputKeyUp, Key: "a", Modifiers: editModifier}, {Kind: InputInsertText, Text: "x"}} {
 		if err := s.Input(t.Context(), id, in); err != nil {

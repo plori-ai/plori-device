@@ -360,7 +360,9 @@ func (t *tab) call(ctx context.Context, name string, a arguments) (string, error
 	case devicewire.ToolBrowserScroll:
 		t.point(ctx, ActionScroll, "")
 		return runBrowserScript(ctx, devicewire.BrowserScrollScript)
-	case devicewire.ToolBrowserSettle, devicewire.ToolBrowserDownloadInfo, devicewire.ToolBrowserExpand:
+	case devicewire.ToolBrowserDownloadInfo:
+		return runBrowserScript(ctx, devicewire.BrowserControlScript(a.Selector))
+	case devicewire.ToolBrowserSettle, devicewire.ToolBrowserExpand:
 		script, err := devicewire.BrowserTargetScript(name, a.Selector)
 		if err != nil {
 			return "", err

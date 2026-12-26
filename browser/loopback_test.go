@@ -106,7 +106,7 @@ func TestLocalAgentSeesItsWebGLPage(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	frames := 0
-	_ = s.Watch(ctx, s.Pages()[0].TargetID, 640, 480, func(ViewFrame) { frames++; cancel() })
+	_ = s.Watch(ctx, s.Pages()[0].TargetID, viewSize(640, 480, 1), func(ViewFrame) { frames++; cancel() })
 	if frames == 0 {
 		t.Error("the live view received no frame")
 	}

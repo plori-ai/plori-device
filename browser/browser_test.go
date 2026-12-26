@@ -19,6 +19,7 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/plori-ai/plori-device/devicewire"
 )
 
 type chromeFixture struct {
@@ -575,5 +576,54 @@ func TestChromeRestart(t *testing.T) {
 	waitFor(t, func() bool { return s.State() == Connected })
 	if got := describe(t, c).URL; got != "about:blank" {
 		t.Fatal(got)
+	}
+}
+
+func TestDownloadInfoReadsControl(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, `<title>Checkout</title><p>Outside the dialog</p><div role=dialog><h2>Send invoice</h2>
+			<p style="display:none">hidden words</p><label for=to>Recipient</label><input id=to data-plori-el=1 value="typed-address" autofocus>
+			<textarea id=note data-plori-el=2 aria-label=Note>typed-note</textarea><div id=body data-plori-el=3 contenteditable aria-label=Message>typed-body</div>
+			<p>Total $92.40</p><button id=send><span id=inner data-plori-el=4>Send now</span></button><input id=ok data-plori-el=5 type=submit value=Confirm>
+			<a id=terms data-plori-el=6 href="/terms?token=secret">Terms</a></div>`)
+	}))
+	defer site.Close()
+	dir := t.TempDir()
+	startChrome(t, dir)
+	c := client(t, newServer(t, dir))
+	good(t, c, "browser_navigate", map[string]any{"url": site.URL})
+	read := func(sel string) (page struct {
+		devicewire.BrowserPage
+		Missing bool
+	}) {
+		t.Helper()
+		raw := good(t, c, "browser_download_info", map[string]any{"selector": sel})
+		if err := json.Unmarshal([]byte(raw), &page); err != nil {
+			t.Fatal(err)
+		}
+		for _, word := range []string{"typed-", "hidden words", "secret", "Outside"} {
+			if strings.Contains(page.Context+page.Control.Label+page.Control.Href, word) {
+				t.Errorf("%s: read %+v", sel, page)
+			}
+		}
+		return page
+	}
+	for sel, want := range map[string]devicewire.BrowserControl{
+		`[data-plori-el="4"]`:      {Role: "button", Label: "Send now"},
+		`[data-plori-el="5"]`:      {Role: "input:submit", Label: "Confirm"},
+		`[data-plori-el="1"]`:      {Role: "input:text", Label: "Recipient"},
+		`[data-plori-el="2"]`:      {Role: "textarea", Label: "Note"},
+		`[data-plori-el="3"]`:      {Role: "div", Label: "Message"},
+		`[data-plori-el="6"]`:      {Role: "link", Label: "Terms", Href: site.URL + "/terms"},
+		devicewire.SelectorFocused: {Role: "input:text", Label: "Recipient"},
+	} {
+		got := read(sel)
+		if got.Control != want || got.Missing || got.Title != "Checkout" || !strings.Contains(got.Context, "Send invoice") || !strings.Contains(got.Context, "Total $92.40") {
+			t.Errorf("%s = %+v", sel, got)
+		}
+	}
+	if got := read(`[data-plori-el="9"]`); !got.Missing || got.Control != (devicewire.BrowserControl{}) {
+		t.Errorf("missing control = %+v", got)
 	}
 }

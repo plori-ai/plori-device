@@ -38,6 +38,9 @@ func BrowserToolSchemas() []BrowserToolSchema {
 			switch a {
 			case ArgSelector:
 				prop["pattern"] = `^\[data-plori-el="(0|[1-9][0-9]{0,3})"\]$`
+				if d.name == ToolBrowserDownloadInfo {
+					prop["pattern"] = `^(\[data-plori-el="(0|[1-9][0-9]{0,3})"\]|` + SelectorFocused + `)$`
+				}
 			case ArgKey:
 				prop["enum"] = []string{"Enter"}
 			}

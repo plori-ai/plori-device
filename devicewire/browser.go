@@ -290,10 +290,102 @@ const browserSettleJS = `(() => {
     busy: window.__ploriBusy || 0, combo: combo, options: opts });
 })()`
 
+// SelectorFocused makes browser_download_info read the control that has the keyboard.
+const SelectorFocused = ":focus"
+
+// BrowserActionCheckPath answers whether an action needs the person's confirmation.
+const BrowserActionCheckPath = "/v1/desktop/browser-action"
+
+// BrowserPage is what browser_download_info reads about a control. Context is the visible text
+// around it, without what a person typed.
+type BrowserPage struct {
+	URL     string         `json:"url"`
+	Title   string         `json:"title"`
+	Context string         `json:"context"`
+	Control BrowserControl `json:"control"`
+}
+
+type BrowserControl struct {
+	Role  string `json:"role"`
+	Label string `json:"label"`
+	Href  string `json:"href,omitempty"`
+}
+
+// BrowserActionCheck describes one action. Value is the chosen option or the pressed key.
+type BrowserActionCheck struct {
+	Action string      `json:"action"`
+	Value  string      `json:"value,omitempty"`
+	Page   BrowserPage `json:"page"`
+}
+
+type BrowserActionVerdict struct {
+	Ask *bool `json:"ask"`
+}
+
 const browserDownloadJS = `(() => {
   const el = document.querySelector(%s);
   const a = el ? el.closest('a[href]') : null;
   return JSON.stringify({
+    href: a ? a.href : '',
+    download: a ? a.hasAttribute('download') : false,
+    url: location.href,
+    type: document.contentType || '',
+    head: document.head ? document.head.childElementCount : 0,
+    body: document.body ? document.body.childElementCount : 0,
+    title: document.title || ''
+  });
+})()`
+
+const browserControlJS = `(() => {
+  const selector = %s, active = document.activeElement;
+  const el = selector === ':focus' ? (active === document.body ? null : active) : document.querySelector(selector);
+  const a = el ? el.closest('a[href]') : null;
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const name = (n) => clean(n.getAttribute('aria-label')) || clean((n.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => (document.getElementById(id) || {}).textContent || '').join(' '));
+  // Visible text and field names below root. What a person typed is left out.
+  const read = (root, at) => {
+    const parts = [];
+    let length = 0, mark = -1, seen = 0;
+    const add = (s) => { s = clean(s); if (s) { parts.push(s); length += s.length + 1; } };
+    const walk = (n) => {
+      if (length > 20000 || ++seen > 20000) return;
+      if (n === at) mark = length;
+      if (n.nodeType === 3) { add(n.nodeValue); return; }
+      if (n.nodeType !== 1 || n.matches('script,style,noscript,template')) return;
+      const contents = getComputedStyle(n).display === 'contents';
+      if (!contents && !n.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return;
+      if (n.matches('input,textarea,select') || n.isContentEditable) {
+        const type = n.type || 'text';
+        add(['submit', 'button', 'reset'].includes(type) ? n.value || type : '[' + type + ' field' + (type === 'hidden' ? '' : ' ' + clean(name(n) || n.getAttribute('placeholder') || n.getAttribute('name'))) + ']');
+        return;
+      }
+      if (n.tagName === 'IMG') { add(n.alt); return; }
+      n.childNodes.forEach(walk);
+    };
+    walk(root);
+    const text = parts.join(' '), start = Math.max(0, mark - 1100);
+    return text.slice(start, start + 1500);
+  };
+  const target = el && (el.closest('a[href],button,[role="button"],[role="menuitem"],[role="option"],[role="tab"],summary') || el);
+  let control = null, context = '';
+  if (target) {
+    const field = target.matches('input,textarea,select') || target.isContentEditable;
+    const labels = [...(target.labels || [])].map(l => read(l, null)).join(' ');
+    const label = name(target) || (field ? (['submit', 'button', 'reset'].includes(target.type) ? target.value || target.type : labels || target.getAttribute('placeholder')) : read(target, null)) || target.getAttribute('title') || target.getAttribute('name');
+    const tag = target.tagName.toLowerCase();
+    control = {role: target.getAttribute('role') || (tag === 'input' ? 'input:' + target.type : tag === 'a' ? 'link' : tag), label: clean(label).slice(0, 200), href: a ? (a.origin + a.pathname).slice(0, 300) : ''};
+    const dialog = target.closest('dialog,[role="dialog"],[role="alertdialog"]');
+    let host = dialog || target.closest('form') || target.parentElement || target;
+    context = read(host, target);
+    while (!dialog && context.length < 200 && host !== document.body && host.parentElement) {
+      host = host.parentElement;
+      context = read(host, target);
+    }
+  }
+  return JSON.stringify({
+    missing: !el,
+    control: control,
+    context: context,
     href: a ? a.href : '',
     download: a ? a.hasAttribute('download') : false,
     url: location.href,
@@ -310,6 +402,13 @@ const browserExpandJS = `(() => {
  details.open = true;
  return 'Expanded';
 })()`
+
+// BrowserControlScript answers browser_download_info in Plori's browser on a computer: the
+// download reading and the control it belongs to.
+func BrowserControlScript(selector string) string {
+	q, _ := json.Marshal(selector)
+	return fmt.Sprintf(browserControlJS, q)
+}
 
 func BrowserTargetScript(operation, selector string) (string, error) {
 	q, _ := json.Marshal(selector)

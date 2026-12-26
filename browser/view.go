@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"image/jpeg"
+	"math"
 	"sync"
 	"time"
 
 	cdpbrowser "github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/dom"
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
 	cdpruntime "github.com/chromedp/cdproto/runtime"
@@ -22,7 +24,7 @@ import (
 
 // The view API lets the Plori app show an agent's page live beside the conversation, let the
 // person act on it, and draw the agent's cursor. It uses only Chrome DevTools Protocol commands
-// (Page.startScreencast, Input.*, Page history, Browser window bounds), so any browser engine that
+// (Page.startScreencast, Emulation metrics, Input.*, Page history, Browser window bounds), so any browser engine that
 // implements them can sit behind it.
 
 // Page is one agent page that Plori keeps open for a conversation.
@@ -50,6 +52,18 @@ type ViewFrame struct {
 	ViewportHeight float64
 	At             time.Time
 	JPEG           []byte
+}
+
+// ViewSize is the space that shows a page: CSS pixels and device pixels per CSS pixel.
+type ViewSize struct {
+	Width  int     `json:"width"`
+	Height int     `json:"height"`
+	Scale  float64 `json:"scale"`
+}
+
+// Valid reports whether a page can be laid out in v.
+func (v ViewSize) Valid() bool {
+	return v.Width > 0 && v.Height > 0 && v.Width <= 10000 && v.Height <= 10000 && v.Scale > 0 && v.Scale <= 5
 }
 
 // InputKind names one kind of person input to a page.
@@ -149,9 +163,10 @@ func (s *Server) viewPage(targetID string, activity bool) (*tab, error) {
 	return t, nil
 }
 
-// Watch streams frames of a page, each scaled to fit maxW x maxH, until ctx ends or the page
-// closes. It returns nil when the page closes.
-func (s *Server) Watch(ctx context.Context, targetID string, maxW, maxH int, out func(ViewFrame)) error {
+// Watch streams frames of a page until ctx ends or the page closes. The page is laid out in the
+// last size received, so text keeps its normal size, and gets its window's layout back when Watch
+// ends. It returns nil when the page closes.
+func (s *Server) Watch(ctx context.Context, targetID string, sizes <-chan ViewSize, out func(ViewFrame)) error {
 	t, err := s.viewPage(targetID, false)
 	if err != nil {
 		return err
@@ -185,11 +200,42 @@ func (s *Server) Watch(ctx context.Context, targetID string, maxW, maxH int, out
 		}
 	}))
 	defer cancel()
-	stop := context.AfterFunc(ctx, cancel)
-	defer stop()
+	callCtx, cancelCall := context.WithCancel(wctx)
+	defer cancelCall()
+	defer context.AfterFunc(ctx, cancelCall)()
+	t.viewMu.Lock()
+	t.views++
+	t.viewMu.Unlock()
+	defer func() {
+		t.viewMu.Lock()
+		defer t.viewMu.Unlock()
+		if t.views--; t.views > 0 {
+			return
+		}
+		// Ending the session does not restore the window's layout.
+		restore, done := context.WithTimeout(wctx, 2*time.Second)
+		defer done()
+		_, _ = chromedp.Call(restore, emulation.ClearDeviceMetricsOverride, cdp.Empty{})
+	}()
 	quality := int64(70)
-	if _, err := chromedp.Call(wctx, page.StartScreencast, page.StartScreencastParams{Format: page.StartScreencastFormatJpeg, Quality: &quality, MaxWidth: int64(maxW), MaxHeight: int64(maxH), EveryNthFrame: 1}); err != nil {
-		return s.watchEnd(ctx, t, err)
+	resize := func(v ViewSize) error {
+		if !v.Valid() {
+			return errors.New("browser view: invalid size")
+		}
+		if _, err := chromedp.Call(callCtx, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{Width: int64(v.Width), Height: int64(v.Height), DeviceScaleFactor: v.Scale}); err != nil {
+			return err
+		}
+		w, h := math.Ceil(float64(v.Width)*v.Scale), math.Ceil(float64(v.Height)*v.Scale)
+		_, err := chromedp.Call(callCtx, page.StartScreencast, page.StartScreencastParams{Format: page.StartScreencastFormatJpeg, Quality: &quality, MaxWidth: int64(w), MaxHeight: int64(h), EveryNthFrame: 1})
+		return err
+	}
+	select {
+	case v := <-sizes:
+		if err := resize(v); err != nil {
+			return s.watchEnd(ctx, t, err)
+		}
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	detached, err := chromedp.Detached(wctx)
 	if err != nil {
@@ -206,6 +252,11 @@ func (s *Server) Watch(ctx context.Context, targetID string, maxW, maxH int, out
 			return s.watchEnd(ctx, t, errPageClosed)
 		case <-wctx.Done():
 			return s.watchEnd(ctx, t, errPageClosed)
+		case v := <-sizes:
+			if err := resize(v); err != nil {
+				return s.watchEnd(ctx, t, err)
+			}
+			continue
 		case <-ready:
 		}
 		mu.Lock()
@@ -217,7 +268,7 @@ func (s *Server) Watch(ctx context.Context, targetID string, maxW, maxH int, out
 		}
 		// Acknowledge before delivering, so a slow reader only skips frames.
 		for _, id := range append(acks, f.SessionID) {
-			_, _ = chromedp.Call(wctx, page.ScreencastFrameAck, page.ScreencastFrameAckParams{SessionID: id})
+			_, _ = chromedp.Call(callCtx, page.ScreencastFrameAck, page.ScreencastFrameAckParams{SessionID: id})
 		}
 		cfg, err := jpeg.DecodeConfig(bytes.NewReader(f.Data))
 		if err != nil {
