@@ -42,76 +42,13 @@ func result(text string, failed bool) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}, IsError: failed}
 }
 func (s *Server) addTools() {
-	defs := []struct {
-		name     string
-		required []string
-	}{
-		{devicewire.ToolBrowserNavigate, []string{devicewire.ArgURL}},
-		{devicewire.ToolBrowserReadPage, []string{devicewire.ArgURL, devicewire.ArgFormat}},
-		{devicewire.ToolBrowserBack, nil},
-		{devicewire.ToolBrowserDescribe, nil},
-		{devicewire.ToolBrowserSettle, nil},
-		{devicewire.ToolBrowserDownloadInfo, []string{devicewire.ArgSelector}},
-		{devicewire.ToolBrowserScroll, nil},
-		{devicewire.ToolBrowserExpand, []string{devicewire.ArgSelector}},
-		{devicewire.ToolBrowserClick, []string{devicewire.ArgSelector}},
-		{devicewire.ToolBrowserUpload, []string{devicewire.ArgSelector, devicewire.ArgFiles}},
-		{devicewire.ToolBrowserFill, []string{devicewire.ArgSelector, devicewire.ArgValue}},
-		{devicewire.ToolBrowserSelectOption, []string{devicewire.ArgSelector, devicewire.ArgValue}},
-		{devicewire.ToolBrowserPressKey, []string{devicewire.ArgSelector, devicewire.ArgKey}},
-		{devicewire.ToolBrowserNetworkRequests, nil}, {devicewire.ToolBrowserConsoleMessages, nil}, {devicewire.ToolBrowserClose, nil},
-		{devicewire.ToolBrowserScreenshot, nil},
-	}
 	var enterTool *mcp.Tool
-	for _, d := range defs {
-		props := map[string]any{}
-		args := d.required
-		if d.name == devicewire.ToolBrowserSettle {
-			args = []string{devicewire.ArgSelector}
-		}
-		for _, a := range args {
-			prop := map[string]any{"type": "string"}
-			switch a {
-			case devicewire.ArgSelector:
-				prop["pattern"] = `^\[data-plori-el="(0|[1-9][0-9]{0,3})"\]$`
-			case devicewire.ArgKey:
-				prop["enum"] = []string{"Enter"}
-			}
-			props[a] = prop
-		}
-		if d.name == devicewire.ToolBrowserDescribe {
-			props[devicewire.ArgIncludeFileInputs] = map[string]string{"type": "boolean"}
-		}
-		if d.name == devicewire.ToolBrowserReadPage {
-			props[devicewire.ArgFormat] = map[string]any{"type": "string", "enum": []string{"markdown", "text", "html", "links"}}
-			props[devicewire.ArgWaitFor] = map[string]string{"type": "string"}
-			props[devicewire.ArgTimeoutSeconds] = map[string]any{"type": "integer", "minimum": 1, "maximum": 120}
-		}
-		if d.name == devicewire.ToolBrowserUpload {
-			props[devicewire.ArgFiles] = map[string]any{
-				"type":     "array",
-				"minItems": 1,
-				"maxItems": devicewire.MaxBrowserUploadFiles,
-				"items": map[string]any{
-					"type":                 "object",
-					"minProperties":        1,
-					"maxProperties":        1,
-					"additionalProperties": false,
-					"properties": map[string]any{
-						devicewire.ArgLocalPath:   map[string]string{"type": "string"},
-						devicewire.ArgDownloadURL: map[string]string{"type": "string"},
-					},
-				},
-			}
-		}
-		schema := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
-		if len(d.required) > 0 {
-			schema["required"] = d.required
-		}
-		tool := &mcp.Tool{Name: d.name, InputSchema: schema}
-		if d.name == devicewire.ToolBrowserPressKey {
+	for _, d := range devicewire.BrowserToolSchemas() {
+		tool := &mcp.Tool{Name: d.Name, InputSchema: d.Input}
+		if d.Name == devicewire.ToolBrowserPressKey {
 			enterTool = tool
-			tool = &mcp.Tool{Name: d.name, InputSchema: map[string]any{
+			props := d.Input["properties"].(map[string]any)
+			tool = &mcp.Tool{Name: d.Name, InputSchema: map[string]any{
 				"type": "object", "additionalProperties": false, "required": []string{devicewire.ArgKey},
 				"properties": map[string]any{
 					devicewire.ArgSelector: props[devicewire.ArgSelector],
@@ -121,7 +58,7 @@ func (s *Server) addTools() {
 			}}
 		}
 		mcp.AddTool(s.mcp, tool, func(ctx context.Context, req *mcp.CallToolRequest, args arguments) (*mcp.CallToolResult, any, error) {
-			return s.handleTool(ctx, req.Session, d.name, args), nil, nil
+			return s.handleTool(ctx, req.Session, d.Name, args), nil, nil
 		})
 	}
 	s.mcp.AddReceivingMiddleware(callerTools(enterTool))
@@ -170,7 +107,7 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 		return s.closeTool(ctx, session)
 	}
 	scope, _ := core.RunScopeFrom(ctx)
-	if name == devicewire.ToolBrowserScreenshot && !scope.Local {
+	if name == devicewire.ToolBrowserScreenshot && !scope.Local && scope.AgentPage == "" {
 		return result("Error: Unknown tool", true)
 	}
 	opens := name == devicewire.ToolBrowserNavigate || name == devicewire.ToolBrowserReadPage
@@ -223,16 +160,7 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 		text, err = t.call(callCtx, name, a)
 	}
 	if err != nil {
-		select {
-		case <-t.ctx.Done():
-		case <-chromedp.FromContext(t.ctx).Browser.LostConnection:
-		default:
-			return result("Error: "+displayError(err), true)
-		}
-		if s.opts.ProfileDir != "" {
-			return result("Error: Chrome closed and the tab was lost; try again to open a new tab", true)
-		}
-		return result("Error: Chrome connection was lost; turn remote debugging on and allow the connection", true)
+		return s.pageFailure(t, err)
 	}
 	if image != nil {
 		res := &mcp.CallToolResult{Content: []mcp.Content{image}}
@@ -242,6 +170,19 @@ func (s *Server) handleTool(ctx context.Context, session *mcp.ServerSession, nam
 		return res
 	}
 	return result(text, false)
+}
+
+func (s *Server) pageFailure(t *tab, err error) *mcp.CallToolResult {
+	select {
+	case <-t.ctx.Done():
+	case <-chromedp.FromContext(t.ctx).Browser.LostConnection:
+	default:
+		return result("Error: "+displayError(err), true)
+	}
+	if s.opts.ProfileDir != "" {
+		return result("Error: Chrome closed and the tab was lost; try again to open a new tab", true)
+	}
+	return result("Error: Chrome connection was lost; turn remote debugging on and allow the connection", true)
 }
 
 // closeTool closes the page of the calling run: its conversation's page, or its own page for a

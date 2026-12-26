@@ -28,9 +28,7 @@ import (
 // Page is one agent page that Plori keeps open for a conversation.
 type Page struct {
 	// TargetID identifies the page in the view calls below.
-	TargetID string `json:"targetId"`
-	// ThreadID is the conversation the page belongs to, as the control plane sent it on the
-	// run's request frames. It is empty for a page opened by a run without a thread.
+	TargetID     string `json:"targetId"`
 	ThreadID     string `json:"threadId"`
 	URL          string `json:"url"`
 	Title        string `json:"title"`
@@ -130,7 +128,7 @@ func (s *Server) Pages() []Page {
 	out := make([]Page, 0, len(tabs))
 	for _, t := range tabs {
 		p := t.info
-		p.TargetID, p.ThreadID, p.AgentActive = string(t.id), t.thread, t.session != nil
+		p.TargetID, p.AgentActive = string(t.id), t.session != nil
 		out = append(out, p)
 	}
 	return out

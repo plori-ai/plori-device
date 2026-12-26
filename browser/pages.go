@@ -171,6 +171,7 @@ func (s *Server) page(ctx context.Context, session *mcp.ServerSession, port uint
 	}
 	if t.thread == "" {
 		t.session = session
+		t.info.ThreadID = scope.AgentPage
 		s.tabs[session] = t
 		go func() { _ = session.Wait(); _ = s.closePage(t, nil) }()
 	} else {

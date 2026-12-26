@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -44,12 +45,19 @@ func (c *Core) Tools(ctx context.Context, server devicewire.Server) ([]*mcp.Tool
 }
 
 func (c *Core) Call(ctx context.Context, run string, server devicewire.Server, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	return c.call(ctx, sessionKey{run: run, server: server, local: true}, tool, args)
+}
+
+func (c *Core) CallBrowser(ctx context.Context, run string, remote bool, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	return c.call(ctx, sessionKey{run: run, server: devicewire.ServerBrowser, local: true, agentPage: true, remote: remote}, tool, args)
+}
+
+func (c *Core) call(ctx context.Context, key sessionKey, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
 	params, err := json.Marshal(mcp.CallToolParamsRaw{Name: tool, Arguments: args})
 	if err != nil {
 		return nil, err
 	}
 	payload := fmt.Appendf(nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":%s}`, params)
-	key := sessionKey{run: run, server: server, local: true}
 	session, previous, next, failure, err := c.requestSession(ctx, key, "", "")
 	if err != nil {
 		return nil, err
@@ -68,10 +76,13 @@ func (c *Core) Call(ctx context.Context, run string, server devicewire.Server, t
 		return nil, err
 	}
 	data, err := session.dispatch(ctx, ctx, payload)
-	if server == devicewire.ServerAndroid && session.stopped.Load() {
+	if key.server == devicewire.ServerAndroid && session.stopped.Load() {
 		return nil, deviceError(devicewire.ErrCapabilityOff)
 	}
 	if err != nil {
+		if key.remote && errors.Is(err, ctx.Err()) {
+			return nil, deviceError(devicewire.ErrResultUnknown)
+		}
 		c.mu.Lock()
 		if c.sessions[key] == session {
 			c.closeSession(key)

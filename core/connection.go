@@ -56,6 +56,7 @@ type RunScope struct {
 	// for a run without a thread and from a control plane that does not send it.
 	ThreadID      string
 	FolderGrantID string
+	AgentPage     string
 	// Local is true for a call from an agent on this computer, and false for a call from the relay.
 	Local bool
 	// Ended is closed when the device ends agent work on the server: Stop, the server
@@ -271,9 +272,11 @@ func (c *Core) rejectCredential() error {
 }
 
 type sessionKey struct {
-	run    string
-	server devicewire.Server
-	local  bool
+	run       string
+	server    devicewire.Server
+	local     bool
+	agentPage bool
+	remote    bool
 }
 type rpcSession struct {
 	scope      RunScope
@@ -644,7 +647,7 @@ func (c *Core) acquireLocked(key sessionKey) bool {
 	if c.releasing[key.run] != nil {
 		return false
 	}
-	if key.server == devicewire.ServerAndroid {
+	if key.agentPage || key.server == devicewire.ServerAndroid {
 		return true
 	}
 	for session := range c.sessions {
@@ -682,7 +685,10 @@ func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID, gra
 	if session == nil {
 		var err error
 		var ended chan struct{}
-		scope := RunScope{RunID: key.run, ThreadID: threadID, FolderGrantID: grantID, Local: key.local}
+		scope := RunScope{RunID: key.run, ThreadID: threadID, FolderGrantID: grantID, Local: key.local && !key.remote}
+		if key.agentPage {
+			scope.AgentPage = key.run
+		}
 		if key.local {
 			ctx = context.Background()
 			ended = make(chan struct{})

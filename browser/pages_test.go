@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -621,5 +622,101 @@ func TestScaledViewEditing(t *testing.T) {
 	}
 	if got := evalOn[string](t, s, id, `document.querySelector("input").value`); got != "x" {
 		t.Fatalf("edited value %q", got)
+	}
+}
+
+func TestDesktopConversationPages(t *testing.T) {
+	s := managedServer(t, filepath.Join(t.TempDir(), "profile"))
+	site := testSite(t)
+	c := new(core.Core)
+	c.Register(devicewire.ServerBrowser, s.MCP())
+	c.SetSettings(core.Settings{Browser: true})
+	call := func(run, tool, args string) string {
+		t.Helper()
+		res, err := c.CallBrowser(t.Context(), run, run != "local-one", tool, json.RawMessage(args))
+		if err != nil || res.IsError {
+			t.Fatalf("%s: %v %+v", run, err, res)
+		}
+		return res.Content[0].(*mcp.TextContent).Text
+	}
+	for _, run := range []string{"local-one", "local-office:one"} {
+		defer c.EndRun(run)
+		call(run, devicewire.ToolBrowserNavigate, fmt.Sprintf(`{"url":%q}`, site.URL+"/a"))
+	}
+	remote := onlyPage(t, s, "local-office:one")
+	if !remote.AgentActive || remote.TargetID == onlyPage(t, s, "local-one").TargetID {
+		t.Fatal(s.Pages())
+	}
+	for _, input := range []ViewInput{{Kind: InputMouseDown, X: 25, Y: 16}, {Kind: InputMouseUp, X: 25, Y: 16}, {Kind: InputInsertText, Text: "orders"}} {
+		if err := s.Input(t.Context(), remote.TargetID, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.ReleaseRun("local-office:one")
+	shot, err := c.CallBrowser(t.Context(), "local-office:one", true, devicewire.ToolBrowserScreenshot, json.RawMessage("{}"))
+	if err != nil || shot.IsError || len(shot.Content) != 1 {
+		t.Fatalf("remote screenshot: %v %+v", err, shot)
+	}
+	if _, ok := shot.Content[0].(*mcp.ImageContent); !ok {
+		t.Fatalf("remote screenshot: %T", shot.Content[0])
+	}
+	for _, run := range []string{"local-one", "local-office:one"} {
+		text := call(run, devicewire.ToolBrowserDescribe, "{}")
+		if strings.Contains(text, "orders") != (run == "local-office:one") {
+			t.Fatalf("%s saw %s", run, text)
+		}
+	}
+	c.EndRun("local-office:one")
+	waitFor(t, func() bool { return len(s.Pages()) == 1 })
+	onlyPage(t, s, "local-one")
+}
+
+func TestDesktopBrowserInterruptedCall(t *testing.T) {
+	s := managedServer(t, filepath.Join(t.TempDir(), "profile"))
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/wait" {
+			close(started)
+			<-finish
+		}
+		fmt.Fprint(w, "<title>orders</title>")
+	}))
+	defer site.Close()
+	defer close(finish)
+	c := new(core.Core)
+	c.Register(devicewire.ServerBrowser, s.MCP())
+	c.SetSettings(core.Settings{Browser: true})
+	const run = "local-office:one"
+	defer c.EndRun(run)
+	navigate := func(ctx context.Context, path string) error {
+		reply, err := c.CallBrowser(ctx, run, true, devicewire.ToolBrowserNavigate, json.RawMessage(fmt.Sprintf(`{"url":%q}`, site.URL+path)))
+		if err == nil && reply.IsError {
+			return fmt.Errorf("navigation: %v", reply.Content)
+		}
+		return err
+	}
+	if err := navigate(t.Context(), "/"); err != nil {
+		t.Fatal(err)
+	}
+	id := onlyPage(t, s, run).TargetID
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- navigate(ctx, "/wait") }()
+	select {
+	case <-started:
+		cancel()
+	case <-time.After(5 * time.Second):
+		t.Fatal("no pending navigation")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("interrupted navigation succeeded")
+	}
+	if err := navigate(t.Context(), "/"); err != nil {
+		t.Fatal(err)
+	}
+	if got := onlyPage(t, s, run).TargetID; got != id {
+		t.Fatal("interrupted call replaced the page")
 	}
 }
