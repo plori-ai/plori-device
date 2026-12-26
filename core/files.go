@@ -32,10 +32,14 @@ type Folder interface {
 	ViewImage(context.Context, devicewire.ComputerViewImageArgs) (devicewire.ComputerViewImageResult, *devicewire.ComputerError)
 }
 
+func (r *rpcSession) acquireFileLease(host FileHost) {
+	r.release = host.AcquireFileLease()
+	close(r.hookDone)
+}
+
 func (c *Core) RegisterFiles(host FileHost) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closeFilesLocked("")
+	drains := c.closeFilesLocked("")
 	c.files = host
 	if host == nil {
 		delete(c.servers, devicewire.ServerFiles)
@@ -46,6 +50,8 @@ func (c *Core) RegisterFiles(host FileHost) {
 		c.servers[devicewire.ServerFiles] = filesServer(host)
 	}
 	c.changedLocked()
+	c.mu.Unlock()
+	drains.wait()
 }
 
 func (c *Core) rejectFiles() {
@@ -59,22 +65,26 @@ func (c *Core) rejectFiles() {
 
 func (c *Core) disconnectFiles() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closeFilesLocked("")
+	drains := c.closeFilesLocked("")
+	c.mu.Unlock()
+	drains.wait()
 }
 
 func (c *Core) RevokeFolder(grantID string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closeFilesLocked(grantID)
+	drains := c.closeFilesLocked(grantID)
+	c.mu.Unlock()
+	drains.wait()
 }
 
-func (c *Core) closeFilesLocked(grantID string) {
+func (c *Core) closeFilesLocked(grantID string) sessionDrains {
+	var drains sessionDrains
 	for key, s := range c.sessions {
 		if key.server == devicewire.ServerFiles && (grantID == "" || s.scope.FolderGrantID == grantID) {
-			c.closeSession(key)
+			drains = append(drains, c.closeSession(key))
 		}
 	}
+	return drains
 }
 
 func filesServer(host FileHost) *mcp.Server {

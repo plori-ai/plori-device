@@ -47,7 +47,7 @@ type target struct{ server devicewire.Server }
 type lease struct {
 	run     string
 	touched time.Time
-	local   bool
+	pinned  bool
 }
 type Leases struct {
 	mu     sync.Mutex
@@ -59,7 +59,7 @@ func (l *Leases) Acquire(server devicewire.Server, run string) bool {
 	return l.acquire(server, run, false)
 }
 
-func (l *Leases) acquire(server devicewire.Server, run string, local bool) bool {
+func (l *Leases) acquire(server devicewire.Server, run string, pinned bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -71,10 +71,10 @@ func (l *Leases) acquire(server devicewire.Server, run string, local bool) bool 
 	}
 	key := target{server: server}
 	old, ok := l.leases[key]
-	if ok && old.run != run && (old.local || now.Sub(old.touched) < devicewire.LeaseIdle) {
+	if ok && old.run != run && (old.pinned || now.Sub(old.touched) < devicewire.LeaseIdle) {
 		return false
 	}
-	l.leases[key] = lease{run, now, local}
+	l.leases[key] = lease{run, now, pinned}
 	return true
 }
 func (l *Leases) Release(run string) {

@@ -110,15 +110,15 @@ func (c *Core) call(ctx context.Context, key sessionKey, tool string, args json.
 }
 
 func (c *Core) ReleaseRun(run string) {
-	<-c.release(run, true)
+	sessionDrains{c.release(run, true)}.wait()
 }
 
 func (c *Core) EndRun(run string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	var drains sessionDrains
 	for key := range c.sessions {
 		if key.local && key.run == run {
-			c.closeSession(key)
+			drains = append(drains, c.closeSession(key))
 		}
 	}
 	for key := range c.stopped {
@@ -126,4 +126,6 @@ func (c *Core) EndRun(run string) {
 			delete(c.stopped, key)
 		}
 	}
+	c.mu.Unlock()
+	drains.wait()
 }

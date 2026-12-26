@@ -111,10 +111,11 @@ func (c *Core) Register(name devicewire.Server, server *mcp.Server) {
 	c.servers[name] = server
 }
 func (c *Core) SetSettings(s Settings) {
+	var drains sessionDrains
 	c.mu.Lock()
 	for key := range c.sessions {
 		if c.settings.Enabled(key.server) && !s.Enabled(key.server) {
-			c.stopSession(key)
+			drains = append(drains, c.stopSession(key))
 		}
 	}
 	for name := range c.ended {
@@ -125,6 +126,7 @@ func (c *Core) SetSettings(s Settings) {
 	c.settings = s
 	c.changedLocked()
 	c.mu.Unlock()
+	drains.wait()
 }
 
 func (c *Core) changedLocked() {
@@ -138,20 +140,22 @@ func (c *Core) changedLocked() {
 
 // StopServer stops every run on the server and ends the state the server keeps across runs.
 func (c *Core) StopServer(name devicewire.Server) {
+	var drains sessionDrains
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for key := range c.sessions {
 		if key.server == name {
-			c.stopSession(key)
+			drains = append(drains, c.stopSession(key))
 		}
 	}
 	c.endLocked(name, false)
+	c.mu.Unlock()
+	drains.wait()
 }
 
-func (c *Core) stopSession(key sessionKey) {
+func (c *Core) stopSession(key sessionKey) <-chan struct{} {
 	c.stopped[key] = true
 	c.sessions[key].stopped.Store(true)
-	c.closeSession(key)
+	return c.closeSession(key)
 }
 
 func (c *Core) hello(id string) devicewire.Frame {
@@ -293,6 +297,8 @@ type rpcSession struct {
 	generation uint64
 	ended      chan struct{}
 	release    func()
+	closing    chan struct{}
+	hookDone   chan struct{}
 }
 
 type leaseKey struct{}
@@ -465,11 +471,11 @@ func (r *rpcSession) dispatch(ctx, sessionCtx context.Context, payload []byte) (
 }
 
 func (c *Core) endRelay() {
+	var drains sessionDrains
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for key := range c.sessions {
 		if !key.local {
-			c.closeSession(key)
+			drains = append(drains, c.closeSession(key))
 		}
 	}
 	for key := range c.stopped {
@@ -479,21 +485,55 @@ func (c *Core) endRelay() {
 	}
 	c.endLocked("", true)
 	c.changed = nil
+	c.mu.Unlock()
+	drains.wait()
 }
 
-func (c *Core) closeSession(key sessionKey) {
+type sessionDrains []<-chan struct{}
+
+func (drains sessionDrains) wait() {
+	if len(drains) == 0 {
+		return
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for _, done := range drains {
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+// The session fences its target until both SDK handlers and lease callbacks have returned.
+func (c *Core) closeSession(key sessionKey) <-chan struct{} {
 	session := c.sessions[key]
+	if session.closing != nil {
+		return session.closing
+	}
+	session.closing = make(chan struct{})
 	if session.timer != nil {
 		session.timer.Stop()
 	}
-	delete(c.sessions, key)
-	c.leases.releaseTarget(key.server, key.run)
 	if session.ended != nil {
 		close(session.ended)
 	}
-	_ = session.conn.Close()
-	_ = session.server.Close()
-	session.releaseLease()
+	hook := session.hookDone
+	go func() {
+		_ = session.conn.Close()
+		_ = session.server.Close()
+		if hook != nil {
+			<-hook
+		}
+		session.releaseLease()
+		c.mu.Lock()
+		delete(c.sessions, key)
+		c.releaseTarget(key)
+		close(session.closing)
+		c.mu.Unlock()
+	}()
+	return session.closing
 }
 
 func (c *Core) touchSession(key sessionKey, session *rpcSession) {
@@ -505,7 +545,7 @@ func (c *Core) touchSession(key sessionKey, session *rpcSession) {
 	session.timer = time.AfterFunc(devicewire.LeaseIdle, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.sessions[key] != session || session.generation != generation || c.releasing[key.run] != nil {
+		if c.sessions[key] != session || session.generation != generation {
 			return
 		}
 		c.closeSession(key)
@@ -516,16 +556,17 @@ type deviceConnection struct {
 	core        *Core
 	ctx, parent context.Context
 	conn        *websocket.Conn
-	writeMu     sync.Mutex
 }
 
 func (d *deviceConnection) write(f devicewire.Frame) error {
 	if len(f.Payload) > devicewire.MaxPayloadBytes {
 		return errors.New("response exceeds payload limit")
 	}
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	return wsjson.Write(d.ctx, d.conn, f)
+	// coder/websocket serializes complete writes and honors the caller's deadline
+	// while waiting for its writer. A stalled peer must not also block heartbeats.
+	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
+	defer cancel()
+	return wsjson.Write(ctx, d.conn, f)
 }
 
 func (c *Core) serve(parent context.Context, conn *websocket.Conn, id string) error {
@@ -587,16 +628,10 @@ func (d *deviceConnection) handle(f devicewire.Frame) error {
 	return nil
 }
 
-type closingSession struct {
-	key     sessionKey
-	session *rpcSession
-	done    <-chan struct{}
-}
-
 func (c *Core) release(runID string, local bool) <-chan struct{} {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if done := c.releasing[runID]; done != nil {
-		c.mu.Unlock()
 		return done
 	}
 	if c.releasing == nil {
@@ -604,58 +639,91 @@ func (c *Core) release(runID string, local bool) <-chan struct{} {
 	}
 	done := make(chan struct{})
 	c.releasing[runID] = done
-	var closing []closingSession
-	for key, session := range c.sessions {
-		if key.run == runID && key.local == local {
-			closing = append(closing, closingSession{key, session, session.turn})
+	pending := 0
+	finish := func() {
+		if !local {
+			for key := range c.stopped {
+				if key.run == runID && !key.local {
+					delete(c.stopped, key)
+				}
+			}
 		}
+		close(done)
+		delete(c.releasing, runID)
 	}
-	c.mu.Unlock()
-	go c.finishRelease(runID, closing, local)
+	for key, session := range c.sessions {
+		if key.run != runID || key.local != local {
+			continue
+		}
+		if local && session.closing == nil {
+			c.touchSession(key, session)
+		}
+		pending++
+		go func() {
+			c.releaseSession(key, session)
+			c.mu.Lock()
+			pending--
+			if pending == 0 {
+				finish()
+			}
+			c.mu.Unlock()
+		}()
+	}
+	if pending == 0 {
+		finish()
+	}
 	return done
 }
 
-func (c *Core) finishRelease(runID string, closing []closingSession, local bool) {
-	for _, item := range closing {
-		<-item.done
-	}
+func (c *Core) releaseSession(key sessionKey, session *rpcSession) {
+	<-session.turn
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, item := range closing {
-		if c.sessions[item.key] != item.session {
-			continue
-		}
-		if local {
-			item.session.releaseLease()
-			c.leases.releaseTarget(item.key.server, runID)
-		} else {
-			c.closeSession(item.key)
-		}
+	if c.sessions[key] != session {
+		c.mu.Unlock()
+		return
 	}
-	if !local {
-		for key := range c.stopped {
-			if key.run == runID && !key.local {
-				delete(c.stopped, key)
-			}
-		}
+	if !key.local || session.closing != nil {
+		done := c.closeSession(key)
+		c.mu.Unlock()
+		<-done
+		return
 	}
-	close(c.releasing[runID])
-	delete(c.releasing, runID)
+	session.timer.Stop()
+	session.generation++
+	session.hookDone = make(chan struct{})
+	c.mu.Unlock()
+	session.releaseLease()
+	c.mu.Lock()
+	close(session.hookDone)
+	session.hookDone = nil
+	if session.closing == nil {
+		c.releaseTarget(key)
+	}
+	c.mu.Unlock()
+}
+
+func (key sessionKey) exclusive() bool {
+	return !key.agentPage && key.server != devicewire.ServerAndroid
+}
+
+func (c *Core) releaseTarget(key sessionKey) {
+	if key.exclusive() {
+		c.leases.releaseTarget(key.server, key.run)
+	}
 }
 
 func (c *Core) acquireLocked(key sessionKey) bool {
 	if c.releasing[key.run] != nil {
 		return false
 	}
-	if key.agentPage || key.server == devicewire.ServerAndroid {
+	if session := c.sessions[key]; session != nil && session.closing != nil {
+		return false
+	}
+	if !key.exclusive() {
 		return true
 	}
-	for session := range c.sessions {
-		if !session.local && session.server == key.server && c.releasing[session.run] != nil {
-			return false
-		}
-	}
-	return c.leases.acquire(key.server, key.run, key.local)
+	// Core's idle timer starts teardown. Only completed teardown permits takeover.
+	return c.leases.acquire(key.server, key.run, true)
 }
 
 func (c *Core) enabledServer(server devicewire.Server) *mcp.Server {
@@ -698,12 +766,13 @@ func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID, gra
 		}
 		session, err = newSession(WithRunScope(ctx, scope), srv)
 		if err != nil {
-			c.leases.releaseTarget(key.server, key.run)
+			c.releaseTarget(key)
 			return nil, nil, nil, "", err
 		}
 		session.scope = scope
 		if key.server == devicewire.ServerFiles {
-			session.release = c.files.AcquireFileLease()
+			session.hookDone = make(chan struct{})
+			go session.acquireFileLease(c.files)
 		}
 		session.ended = ended
 		if c.sessions == nil {
@@ -752,6 +821,14 @@ func (d *deviceConnection) dispatch(f devicewire.Frame, rpcID json.RawMessage, n
 	<-previous
 	if d.ctx.Err() != nil {
 		return
+	}
+	if f.Server == devicewire.ServerFiles {
+		select {
+		case <-session.hookDone:
+		case <-session.closed:
+			_ = d.write(devicewire.Frame{Type: devicewire.FrameResponse, ID: f.ID, Payload: devicewire.ErrorResponse(rpcID, devicewire.ErrResultUnknown, string(devicewire.ErrResultUnknown))})
+			return
+		}
 	}
 	payload, err := session.dispatch(d.ctx, d.parent, f.Payload)
 	if notification {
