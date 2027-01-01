@@ -124,7 +124,8 @@ func loopbackHandler(state string, results chan<- loopbackResult) http.HandlerFu
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, signInPage("Sign-in failed. Return to Plori to try again."))
 		} else {
-			_, _ = io.WriteString(w, signInPage("Signed in. You can return to Plori."))
+			// The app still has to exchange the code, register the device and save the session.
+			_, _ = io.WriteString(w, signInPage("Return to Plori to finish signing in."))
 		}
 		select {
 		case results <- result:

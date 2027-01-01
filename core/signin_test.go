@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -80,12 +81,19 @@ func (s *signInServer) authorize(t *testing.T, base, raw, provider string) url.V
 	return q
 }
 
-func callback(redirectURI string, query url.Values) (int, error) {
+func callback(t *testing.T, redirectURI string, query url.Values) (int, error) {
 	resp, err := http.Get(redirectURI + "?" + query.Encode())
 	if err != nil {
 		return 0, err
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
+	page, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, err
+	}
+	if resp.StatusCode == http.StatusOK && !strings.Contains(string(page), "Return to Plori to finish signing in.") {
+		t.Errorf("unexpected callback before registration: %s", page)
+	}
 	return resp.StatusCode, nil
 }
 
@@ -110,7 +118,7 @@ func TestDesktopSignIn(t *testing.T) {
 				go func() {
 					var got []int
 					for _, state := range []string{"wrong", q.Get("state")} {
-						status, err := callback(q.Get("redirect_uri"), url.Values{"code": {"code"}, "state": {state}})
+						status, err := callback(t, q.Get("redirect_uri"), url.Values{"code": {"code"}, "state": {state}})
 						if err != nil {
 							t.Error(err)
 						}
@@ -165,12 +173,8 @@ func TestDesktopSignInFailures(t *testing.T) {
 				if tc.query != nil {
 					query = tc.query(q.Get("state"))
 				}
-				go func() {
-					if _, err := callback(q.Get("redirect_uri"), query); err != nil {
-						t.Error(err)
-					}
-				}()
-				return nil
+				_, err := callback(t, q.Get("redirect_uri"), query)
+				return err
 			}
 			o := signInOptions(server.URL, open)
 			o.Provider = "github"
@@ -197,7 +201,7 @@ func TestDesktopSignInCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
 	}
-	if _, err := callback(redirect, url.Values{"code": {"code"}}); err == nil {
+	if _, err := callback(t, redirect, url.Values{"code": {"code"}}); err == nil {
 		t.Fatal("callback listener still open after cancel")
 	}
 }
