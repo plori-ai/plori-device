@@ -162,7 +162,7 @@ func (c *Core) hello(id string) devicewire.Frame {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	servers := []devicewire.Server{}
-	for _, n := range []devicewire.Server{devicewire.ServerBrowser, devicewire.ServerAndroid, devicewire.ServerIOS, devicewire.ServerFiles, devicewire.ServerEcho} {
+	for _, n := range []devicewire.Server{devicewire.ServerBrowser, devicewire.ServerAndroid, devicewire.ServerFiles, devicewire.ServerEcho} {
 		if c.enabledServer(n) != nil {
 			servers = append(servers, n)
 		}
@@ -703,7 +703,8 @@ func (c *Core) releaseSession(key sessionKey, session *rpcSession) {
 }
 
 func (key sessionKey) exclusive() bool {
-	return !key.agentPage && key.server != devicewire.ServerAndroid
+	// Phone drivers lease individual devices by serial.
+	return !key.agentPage && key.server != devicewire.ServerAndroid && key.server != devicewire.ServerIOS
 }
 
 func (c *Core) releaseTarget(key sessionKey) {
@@ -740,7 +741,8 @@ func (c *Core) requestSession(ctx context.Context, key sessionKey, threadID, gra
 		return nil, nil, nil, "", err
 	}
 	srv := c.enabledServer(key.server)
-	if srv == nil || c.stopped[key] {
+	// iOS is available only to agents running through the local Desktop grant.
+	if srv == nil || c.stopped[key] || key.server == devicewire.ServerIOS && (!key.local || key.remote) {
 		return nil, nil, nil, devicewire.ErrCapabilityOff, nil
 	}
 	session := c.sessions[key]

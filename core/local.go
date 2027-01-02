@@ -76,7 +76,7 @@ func (c *Core) call(ctx context.Context, key sessionKey, tool string, args json.
 		return nil, err
 	}
 	data, err := session.dispatch(ctx, ctx, payload)
-	if key.server == devicewire.ServerAndroid && session.stopped.Load() {
+	if (key.server == devicewire.ServerAndroid || key.server == devicewire.ServerIOS) && session.stopped.Load() {
 		return nil, deviceError(devicewire.ErrCapabilityOff)
 	}
 	if err != nil {

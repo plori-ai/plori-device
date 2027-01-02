@@ -162,3 +162,21 @@ func TestSessionShutdownWhileReleasing(t *testing.T) {
 		localEcho(t, c, "two", "")
 	})
 }
+
+func TestIOSLocalOnly(t *testing.T) {
+	c := new(Core)
+	c.Register(devicewire.ServerIOS, echoServer())
+	c.SetSettings(Settings{IOS: true})
+	if len(c.hello("").Hello.Servers) != 0 {
+		t.Fatal("local iOS advertised to the relay")
+	}
+	for _, key := range []sessionKey{{run: "relay", server: devicewire.ServerIOS}, {run: "remote", server: devicewire.ServerIOS, local: true, remote: true}} {
+		if _, _, _, fail, err := c.requestSession(t.Context(), key, "", ""); err != nil || fail != devicewire.ErrCapabilityOff {
+			t.Fatalf("remote iOS access %v %v", fail, err)
+		}
+	}
+	defer c.EndRun("local")
+	if _, err := c.Call(t.Context(), "local", devicewire.ServerIOS, "echo", nil); err != nil {
+		t.Fatal(err)
+	}
+}
